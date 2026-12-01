@@ -18,8 +18,8 @@ Todo está en la rama **`main`**:
 | `firmware/`, `scripts/` | Arduino y su interfaz PTZ: **solo respaldo**, no se trabaja |
 | `docs/` | Esta guía, el esquema de la Raspberry e informes |
 
-Las ramas `fusion`, `modulo-asicam` y `apk-foco` son de antes de juntar todo en `main` y ya no se
-usan. Los ejecutables están en [Releases](https://github.com/GGm4nS3c/ufomount/releases), no en el
+Es la única rama: las anteriores (`fusion`, `modulo-asicam`, `apk-foco`) se unieron a `main` y se
+borraron. Los ejecutables están en [Releases](https://github.com/GGm4nS3c/ufomount/releases), no en el
 repo: las `v5.0-beta` son de la Raspberry y la `v4.1` del Arduino.
 
 ## Solo usar el programa
