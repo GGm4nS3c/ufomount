@@ -51,17 +51,29 @@ montura.
 
 ## Pantalla completa (modo Montura completa)
 
-**Doble clic en la imagen** (o el botón *Pantalla completa*, o F11) muestra solo el video, a
-pantalla completa, y la montura se sigue manejando:
+**Doble clic en la imagen** (o el botón *Pantalla completa*, o F11) muestra el video a
+pantalla completa. Sobre la imagen va solo un panel chico, abajo a la izquierda (cerca del 2 %
+de una pantalla 1080p):
+
+| En el panel | Qué muestra |
+|---|---|
+| Dial naranja | Giro (X) visto desde arriba: hacia dónde apunta, en grados. Verde = recorrido de 270°, rojo = zona ciega de atrás |
+| Semicírculo azul | Inclinación (Y) vista de costado. Verde = permitido, rojo = fuera de los límites del tilt |
+| Red | Lo que llega de la cámara, en Mbit/s |
+| FPS | Cuadros por segundo recibidos (0 si dejan de llegar) |
+| Exposición, Ganancia | Los valores del último cuadro (*auto* si están en automático) |
+| Velocidad | La de la montura en °/s, o *sin montura* si no está conectada |
+
+Las agujas se ponen grises si la montura no contesta. La montura se sigue manejando:
 
 | Acción | Cómo |
 |---|---|
-| Mover | flechas del teclado, mando, o los botones ▲ ▼ ◀ ▶ abajo a la derecha (mantener apretado) |
-| Parar | Espacio, botón STOP o B del mando |
-| Velocidad | `+` / `−` (Fino 2 °/s, Normal 8 °/s, Avión 25 °/s) o los botones − + |
+| Mover | flechas del teclado o mando |
+| Parar | Espacio o B del mando |
+| Velocidad | `+` / `−` (Fino 2 °/s, Normal 8 °/s, Avión 25 °/s) |
 | Salir | Esc o doble clic en la imagen |
 
-Arriba a la derecha se ven el pan y el tilt en grados, la velocidad y el estado de la montura.
+Al entrar, una línea arriba recuerda estas teclas y se va a los 6 segundos.
 
 ## Uso
 
@@ -81,6 +93,17 @@ Necesita **numpy** y **pyserial**; el mando es opcional (**pygame**). Recuerda e
 en `~/.ufomount_app.json`; la cámara y la montura guardan sus ajustes como siempre
 (`~/.asicam_gui.json`, `~/.ufomount_ptz.json`).
 
+## Iconos
+
+Los iconos de los botones y de la ventana se dibujan en `app/icons.py`, sin archivos de imagen.
+El del `.exe` es `app/ufomount.ico`; si se cambia el logo, se rehace con:
+
+```bash
+python app/icons.py --ico app/ufomount.ico
+```
+
+`python app/icons.py --preview iconos.png` dibuja todos para revisarlos.
+
 ## Cómo está hecho
 
 No modifica las interfaces existentes: `scripts/ptz_gui.py` (montura) y
@@ -95,12 +118,13 @@ hay puertos COM.
 python app/ufomount.py --simulate --selftest
 ```
 
-Recorre el menú y los tres modos como un usuario (24 pruebas): conexión, foco del teclado, flechas, doble clic a
-pantalla completa, video en pantalla completa, botones sobre la imagen, velocidad, Esc. Sin
+Recorre el menú y los tres modos como un usuario (27 pruebas): conexión, iconos, foco del teclado,
+flechas, doble clic a pantalla completa, video y panel en pantalla completa (diales, red, FPS,
+exposición, ganancia, velocidad y cuánto tapa), velocidad, Esc. Sin
 `--simulate` se prueba contra la Pi real: **mueve los servos** un poco y los deja centrados.
 
 ## Ejecutable
 
 ```bash
-python -m PyInstaller --noconfirm --onefile --windowed --name Ufomount --paths scripts --paths asicam/pc app/ufomount.py
+python -m PyInstaller --noconfirm --onefile --windowed --name Ufomount --icon app/ufomount.ico --paths scripts --paths asicam/pc --paths app app/ufomount.py
 ```

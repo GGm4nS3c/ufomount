@@ -8,9 +8,11 @@ Modos:
     Camara             solo la camara: vista en vivo y todos sus ajustes.
     Montura completa   camara y montura en una ventana, con los paneles a gusto
                        (la division se arrastra). Doble clic en la imagen =
-                       pantalla completa; ahi la montura se sigue moviendo con
-                       las flechas, el mando o los botones sobre la imagen.
-                       Esc o doble clic para salir.
+                       pantalla completa: un panel chico muestra hacia donde
+                       apunta la montura (con sus limites), la red, los FPS,
+                       la exposicion, la ganancia y la velocidad; la montura se
+                       sigue moviendo con las flechas o el mando. Esc o doble
+                       clic para salir.
 
 No modifica las interfaces existentes: usa scripts/ptz_gui.py y
 asicam/pc/asicam_gui.py tal cual, cada una dentro de un contenedor de esta
@@ -27,7 +29,9 @@ Uso:
 """
 
 import argparse
+import gc
 import json
+import math
 import os
 import socket
 import sys
@@ -47,11 +51,12 @@ for _sub in (("app",), ("scripts",), ("asicam", "pc")):
 
 import asicam_gui as CAM  # noqa: E402
 import direct_link  # noqa: E402
+import icons  # noqa: E402
 import ptz_gui as PTZ  # noqa: E402
 from asicam_client import discover  # noqa: E402
 
 APP = "UFOMOUNT"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CONFIG_PATH = Path.home() / ".ufomount_app.json"
 PTZ_PORT = 5000
 CAM_CTRL_PORT = 5300
@@ -62,7 +67,6 @@ C_TEXT, C_MUTED, C_LINE, C_ACC = CAM.C_TEXT, CAM.C_MUTED, CAM.C_LINE, CAM.C_ACC
 C_OK, C_WARN, C_ERR = CAM.C_OK, CAM.C_WARN, CAM.C_ERR
 C_X, C_Y = PTZ.C_X, PTZ.C_Y
 C_HUD = "#0B0F13"
-C_STOP = "#5A2A2A"
 
 MODES = [
     ("ptz", "Montura",
@@ -146,6 +150,16 @@ def default_ptz_port(host=None):
     return "%s:%d" % (h, PTZ_PORT) if h else ""
 
 
+def free_closed_windows():
+    """Libera ya, en este hilo, las ventanas Tk que se cerraron.
+
+    Una ventana cerrada queda en ciclos de referencias; si el recolector la libera mas tarde
+    desde otro hilo (busqueda, camara), Tcl aborta el programa ("Tcl_AsyncDelete: async
+    handler deleted by the wrong thread"). Cada ventana nueva (menu, modo) es otro Tk.
+    """
+    gc.collect()
+
+
 def cancel_afters(root):
     """Cancela los temporizadores pendientes de una ventana que se va a cerrar.
 
@@ -225,13 +239,17 @@ class DirectDialog:
                                        style="Direct.TCombobox")
         self.adapter_cb.pack(side="left", padx=6, fill="x", expand=True)
         self.rescan_btn = ttk.Button(row, text="↻", width=3, command=self.scan)
+        icons.put(self.rescan_btn, "refresh", only=True)
         self.rescan_btn.pack(side="left")
         # la barra antes que el registro: asi no queda fuera si la ventana es chica
         bar = tk.Frame(t, bg=C_BG)
         bar.pack(fill="x", side="bottom", padx=18, pady=(2, 14))
         self.go_btn = ttk.Button(bar, text="Activar", command=self.toggle)
         self.go_btn.pack(side="left")
-        ttk.Button(bar, text="Cerrar", command=self.close).pack(side="right")
+        icons.put(self.go_btn, "play")
+        close = ttk.Button(bar, text="Cerrar", command=self.close)
+        close.pack(side="right")
+        icons.put(close, "close")
         self.note = tk.Label(bar, text="", bg=C_BG, fg=C_MUTED, justify="left", wraplength=380)
         self.note.pack(side="left", padx=10)
         self.log = tk.Text(t, height=6, bg=C_PANEL, fg=C_TEXT, bd=0, highlightthickness=0, wrap="word",
@@ -326,7 +344,9 @@ class DirectDialog:
             self._scanned(res)
         if self.link.state == "ready":
             self._look_for_mount()
-        self.go_btn.configure(text="Detener" if self.link.active else "Activar")
+        if self.go_btn.cget("text") != ("Detener" if self.link.active else "Activar"):
+            self.go_btn.configure(text="Detener" if self.link.active else "Activar")
+            icons.put(self.go_btn, "stop" if self.link.active else "play")
         self.adapter_cb.configure(state="disabled" if self.link.active else "readonly")
         lines = "\n".join(self.link.lines)
         if lines != self._shown:
@@ -476,6 +496,7 @@ class Menu:
         r.geometry("760x560")
         r.minsize(640, 520)
         style_root(r)
+        icons.set_window_icon(r)
         r.protocol("WM_DELETE_WINDOW", r.destroy)
 
         head = tk.Frame(r, bg=C_BG)
@@ -498,6 +519,7 @@ class Menu:
         self.host_lbl.pack(side="left")
         self.direct_btn = ttk.Button(foot, text="Conexión directa (sin router)…", command=self.direct)
         self.direct_btn.pack(side="left", padx=12)
+        icons.put(self.direct_btn, "direct")
         tk.Label(foot, text="v%s  ·  teclas 1, 2, 3  ·  Esc: salir" % VERSION, bg=C_BG,
                  fg=C_MUTED).pack(side="right")
         r.bind("<Escape>", lambda e: r.destroy())
@@ -558,8 +580,11 @@ class ModeWindow:
         r.title("%s · %s" % (APP, MODE_NAMES[mode]))
         r.configure(bg=C_BG)
         style_root(r)
+        icons.set_window_icon(r)
         r.protocol("WM_DELETE_WINDOW", self.close)
         {"ptz": self._build_ptz, "cam": self._build_cam, "full": self._build_full}[mode](host)
+        self._decorate(r)
+        self._sync_icons()
         # teclado: las flechas mueven la montura salvo mientras se escribe en un campo
         r.bind_all("<ButtonPress-1>", self._click_focus, "+")
         r.bind_all("<<ComboboxSelected>>", lambda e: self.root.after_idle(self.root.focus_set), "+")
@@ -591,9 +616,43 @@ class ModeWindow:
         except tk.TclError:
             pass
 
+    # iconos para los botones de las interfaces incrustadas, segun su texto
+    BUTTON_ICONS = {"Buscar": "search", "Conectar": "plug", "Desconectar": "plug", "Centrar": "target",
+                    "Ir": "go", "Aplicar": "check", "Por defecto": "undo", "Foto": "camera"}
+    ICON_ONLY = {"↻": "refresh", "…": "folder"}
+
+    def _decorate(self, w):
+        """Pone iconos en los botones de las interfaces incrustadas, sin tocar sus archivos."""
+        for child in w.winfo_children():
+            if isinstance(child, ttk.Button) and not str(child.cget("image")):
+                text = str(child.cget("text"))
+                if text in self.BUTTON_ICONS:
+                    icons.put(child, self.BUTTON_ICONS[text])
+                elif text in self.ICON_ONLY:
+                    icons.put(child, self.ICON_ONLY[text], only=True)
+            self._decorate(child)
+
+    def _sync_icons(self):
+        """Los botones Conectar/Desconectar de las interfaces cambian de texto solos: el icono
+        los sigue (enchufe para conectar, enchufe tachado para desconectar)."""
+        try:
+            for gui in (self.ptz, self.cam):
+                b = getattr(gui, "conn_btn", None)
+                if b is None:
+                    continue
+                want = "unplug" if str(b.cget("text")) == "Desconectar" else "plug"
+                if getattr(b, "_ufo_icon", None) != want:
+                    icons.put(b, want)
+                    b._ufo_icon = want
+        except tk.TclError:
+            return
+        self.root.after(400, self._sync_icons)
+
     # ---------------------------------------------------------------- modos
     def _menu_button(self, bar, column):
-        ttk.Button(bar, text="◂ Menú", command=self.to_menu).grid(row=0, column=column, padx=(10, 2))
+        b = ttk.Button(bar, text="Menú", command=self.to_menu)
+        b.grid(row=0, column=column, padx=(10, 2))
+        icons.put(b, "home")
 
     def _build_ptz(self, host):
         r = self.root
@@ -694,7 +753,6 @@ class ModeWindow:
 
         c = self.cam.canvas
         c.bind("<Double-Button-1>", self._double_click)       # aqui: pantalla completa (no zoom)
-        c.bind("<ButtonRelease-1>", self._hud_release, add="+")
         c.bind("<Configure>", lambda e: self._hud_place(), add="+")
         r.bind("<Escape>", lambda e: self.set_fullscreen(False))
         r.bind("<F11>", lambda e: self.set_fullscreen(not self.fullscreen))
@@ -723,15 +781,21 @@ class ModeWindow:
         self.host_cb.pack(side="left", padx=4)
         self.find_btn = ttk.Button(bar, text="Buscar", command=self.find)
         self.find_btn.pack(side="left", padx=(4, 0))
+        icons.put(self.find_btn, "search")
         self.conn_btn = ttk.Button(bar, text="Conectar", command=self.toggle_connection)
         self.conn_btn.pack(side="left", padx=8)
+        icons.put(self.conn_btn, "plug")
         self.direct_btn = ttk.Button(bar, text="Sin router…", command=self.direct)
         self.direct_btn.pack(side="left")
+        icons.put(self.direct_btn, "direct")
         self.hint_lbl = tk.Label(bar, text="", bg=C_PANEL, fg=C_MUTED)
         self.hint_lbl.pack(side="left", padx=6)
-        ttk.Button(bar, text="◂ Menú", command=self.to_menu).pack(side="right", padx=(8, 2))
-        ttk.Button(bar, text="Pantalla completa", command=lambda: self.set_fullscreen(True)).pack(
-            side="right", padx=4)
+        menu = ttk.Button(bar, text="Menú", command=self.to_menu)
+        menu.pack(side="right", padx=(8, 2))
+        icons.put(menu, "home")
+        full = ttk.Button(bar, text="Pantalla completa", command=lambda: self.set_fullscreen(True))
+        full.pack(side="right", padx=4)
+        icons.put(full, "fullscreen")
         self.mount_lbl = tk.Label(bar, text="montura: desconectada", bg=C_PANEL2, fg=C_MUTED, padx=10, pady=2)
         self.mount_lbl.pack(side="right", padx=4)
         self.cam_lbl = tk.Label(bar, text="cámara: desconectada", bg=C_PANEL2, fg=C_MUTED, padx=10, pady=2)
@@ -830,7 +894,10 @@ class ModeWindow:
                                                  "funciona igual (reintento cada 8 s)", fg=C_WARN)
                 elif cam.cam is not None and self.hint_lbl.cget("text").startswith("la Raspberry no tiene"):
                     self.hint_lbl.configure(text="")
-            self.conn_btn.configure(text="Desconectar" if self._connected_any() else "Conectar")
+            on = self._connected_any()
+            if self.conn_btn.cget("text") != ("Desconectar" if on else "Conectar"):
+                self.conn_btn.configure(text="Desconectar" if on else "Conectar")
+                icons.put(self.conn_btn, "unplug" if on else "plug")
         except tk.TclError:
             return
         self.root.after(250, self._header_tick)
@@ -854,6 +921,7 @@ class ModeWindow:
             self.header.grid_remove()
             self.paned.paneconfigure(self.ptz_box, hide=True)
             r.attributes("-fullscreen", True)
+            self.cam.canvas.itemconfigure(self.cam.overlay, state="hidden")   # el panel lo reemplaza
             self._hud_create()
             self.cam.canvas.focus_set()
             self._hud_tick()
@@ -861,6 +929,7 @@ class ModeWindow:
             self.fullscreen = False
             r.attributes("-fullscreen", False)
             self._hud_destroy()
+            self.cam.canvas.itemconfigure(self.cam.overlay, state="normal")
             self.header.grid()
             for w in self._hidden:
                 w.grid()
@@ -869,12 +938,15 @@ class ModeWindow:
             if self._sash:
                 r.after(50, lambda: self.paned.sash_place(0, *self._sash))
 
-    def _double_click(self, e):
-        c = self.cam.canvas
-        cur = c.find_withtag("current")
-        if cur and HUD in c.gettags(cur[0]):
-            return                        # doble clic sobre un boton de la pantalla
+    def _double_click(self, _e):
         self.set_fullscreen(not self.fullscreen)
+
+    # Panel de pantalla completa (abajo a la izquierda, chico): hacia donde apunta la
+    # montura con sus limites, y los datos que importan al mirar: red, FPS, exposicion,
+    # ganancia y velocidad. Lo demas no se dibuja sobre la imagen.
+    HUD_R = 34                    # radio de los diales
+    HUD_ROWS = ("Red", "FPS", "Exposición", "Ganancia", "Velocidad")
+    HELP = "Esc o doble clic: salir   ·   Flechas o mando: mover   ·   Espacio: STOP   ·   + / −: velocidad"
 
     def _hud_create(self):
         c = self.cam.canvas
@@ -884,89 +956,149 @@ class ModeWindow:
         def text(**kw):
             return c.create_text(0, 0, tags=(HUD,), **kw)
         h["box"] = c.create_rectangle(0, 0, 0, 0, fill=C_HUD, outline=C_LINE, tags=(HUD,))
-        h["pan_t"] = text(text="PAN X", fill=C_X, font=("Segoe UI", 9, "bold"), anchor="nw")
-        h["pan"] = text(text="", fill=C_X, font=("Consolas", 22, "bold"), anchor="nw")
-        h["tilt_t"] = text(text="TILT Y", fill=C_Y, font=("Segoe UI", 9, "bold"), anchor="nw")
-        h["tilt"] = text(text="", fill=C_Y, font=("Consolas", 22, "bold"), anchor="nw")
-        h["info"] = text(text="", fill=C_MUTED, font=("Segoe UI", 9), anchor="nw")
-        h["hint"] = text(text="Flechas o mando: mover  ·  Espacio: STOP  ·  + / −: velocidad  ·  "
-                              "Esc o doble clic: salir", fill=C_TEXT, font=("Segoe UI", 10), anchor="sw")
-        h["hint_bg"] = c.create_rectangle(0, 0, 0, 0, fill=C_HUD, outline="", tags=(HUD,))
-        self._btns = {}
-        specs = (("up", "▲", C_Y, ("Y", +1)), ("down", "▼", C_Y, ("Y", -1)),
-                 ("left", "◀", C_X, ("X", -1)), ("right", "▶", C_X, ("X", +1)),
-                 ("stop", "STOP", C_TEXT, None), ("slow", "−", C_TEXT, None), ("fast", "+", C_TEXT, None))
-        for name, glyph, color, jog in specs:
-            tag = "hud_" + name
-            fill = C_STOP if name == "stop" else C_PANEL2
-            o = c.create_oval(0, 0, 0, 0, fill=fill, outline=C_LINE, width=2, tags=(HUD, tag))
-            t = c.create_text(0, 0, text=glyph, fill=color, tags=(HUD, tag),
-                              font=("Segoe UI", 10 if name == "stop" else 15, "bold"))
-            self._btns[name] = (o, t, fill)
-            c.tag_bind(tag, "<ButtonPress-1>", lambda e, n=name, j=jog: self._hud_press(n, j))
-        c.tag_lower(h["hint_bg"], h["hint"])
+        h["pan"] = text(text="", fill=C_X, font=("Consolas", 11, "bold"), anchor="n")
+        h["tilt"] = text(text="", fill=C_Y, font=("Consolas", 11, "bold"), anchor="n")
+        h["rows"] = [(text(text=name, fill=C_MUTED, font=("Segoe UI", 9), anchor="w"),
+                      text(text="—", fill=C_MUTED, font=("Consolas", 11, "bold"), anchor="w"))
+                     for name in self.HUD_ROWS]
+        h["help_bg"] = c.create_rectangle(0, 0, 0, 0, fill=C_HUD, outline="", tags=(HUD, "hud_help"))
+        h["help"] = c.create_text(0, 0, text=self.HELP, fill=C_TEXT, font=("Segoe UI", 10), anchor="n",
+                                  tags=(HUD, "hud_help"))
+        self._rate = None             # (t, bytes) para medir la red
+        self._mbps = None
+        self._seq = (None, 0.0)       # ultimo cuadro visto y cuando llego
         self._hud_place()
+        # la ayuda se ve al entrar y despues se va, para no tapar
+        self.root.after(6000, lambda: self.cam.canvas.delete("hud_help"))
 
     def _hud_destroy(self):
         c = self.cam.canvas
         c.delete(HUD)
         self._hud = {}
-        self._btns = {}
 
     def _hud_place(self):
         if not self._hud:
             return
-        c, h = self.cam.canvas, self._hud
+        c, h, R = self.cam.canvas, self._hud, self.HUD_R
         w, ht = c.winfo_width(), c.winfo_height()
-        x1, y1 = w - 300, 48   # bajo la esquina: ahi suelen ir los indicadores de FPS/GPU del sistema
-        c.coords(h["box"], x1, y1, w - 14, y1 + 100)
-        c.coords(h["pan_t"], x1 + 16, y1 + 10)
-        c.coords(h["pan"], x1 + 16, y1 + 26)
-        c.coords(h["tilt_t"], x1 + 150, y1 + 10)
-        c.coords(h["tilt"], x1 + 150, y1 + 26)
-        c.coords(h["info"], x1 + 16, y1 + 72)
-        c.coords(h["hint"], 18, ht - 16)
-        bx = c.bbox(h["hint"])
-        if bx:
-            c.coords(h["hint_bg"], bx[0] - 8, bx[1] - 5, bx[2] + 8, bx[3] + 5)
-        cx, cy, off = w - 120, ht - 130, 66
-        pos = {"up": (cx, cy - off, 30), "down": (cx, cy + off, 30), "left": (cx - off, cy, 30),
-               "right": (cx + off, cy, 30), "stop": (cx, cy, 28),
-               "slow": (cx - off - 92, cy + off, 22), "fast": (cx - off - 40, cy + off, 22)}
-        for name, (x, y, rad) in pos.items():
-            o, t, _ = self._btns[name]
-            c.coords(o, x - rad, y - rad, x + rad, y + rad)
-            c.coords(t, x, y)
-        c.tag_raise(HUD)
+        pad, height = 12, 2 * self.HUD_R + 50
+        x0, y0 = 16, ht - 16 - height
+        px = x0 + pad + R                 # centro del dial de giro (X)
+        tx = px + R + 22                  # centro del semicirculo de inclinacion (Y)
+        cy = y0 + pad + R + 2
+        lx = tx + R + 26                  # columna de datos
+        vx = lx + 80
+        x1 = vx + 104
+        c.coords(h["box"], x0, y0, x1, y0 + height)
+        c.coords(h["pan"], px, cy + R + 8)
+        c.coords(h["tilt"], tx + R / 2, cy + R + 8)
+        step = (height - 2 * pad) / len(self.HUD_ROWS)
+        for i, (lt, vt) in enumerate(h["rows"]):
+            y = y0 + pad + step * (i + 0.5)
+            c.coords(lt, lx, y)
+            c.coords(vt, vx, y)
+        self._hud_geo = (px, tx, cy)
+        if c.find_withtag("hud_help"):
+            c.coords(h["help"], w / 2, 14)
+            bx = c.bbox(h["help"])
+            if bx:
+                c.coords(h["help_bg"], bx[0] - 12, bx[1] - 6, bx[2] + 12, bx[3] + 6)
+        self._hud_dials()
 
-    def _hud_press(self, name, jog):
-        o, _, _ = self._btns[name]
-        self.cam.canvas.itemconfigure(o, fill=C_LINE)
-        if jog is not None:
-            self.ptz.jog_start(jog[0], jog[1], "mouse")
-        elif name == "stop":
-            self.ptz.stop_all()
+    def _hud_dials(self):
+        """Los dos diales, en chico: giro visto desde arriba e inclinacion vista de costado.
+        Verde = recorrido permitido, rojo = donde no llega o no se deja llegar."""
+        c, p, R = self.cam.canvas, self.ptz, self.HUD_R
+        px, tx, cy = self._hud_geo
+        c.delete("hud_dial")
+        t = (HUD, "hud_dial")
+        fov = PTZ.PtzGui.FOV_HALF
+        pan = PTZ.us_to_deg(p.cur["X"], "X")
+        tilt = PTZ.us_to_deg(p.cur["Y"], "Y")
+        ok = p.link.connected and p.pong_ok
+        col_x, col_y = (C_X, C_Y) if ok else (C_MUTED, C_MUTED)
+
+        # giro: 270° alcanzables y la zona ciega de atras
+        box = (px - R, cy - R, px + R, cy + R)
+        ring = (px - R + 2, cy - R + 2, px + R - 2, cy + R - 2)
+        c.create_arc(*box, start=-45, extent=270, style="pieslice", fill=C_PANEL2, outline="", tags=t)
+        c.create_arc(*box, start=225, extent=90, style="pieslice", fill=PTZ.C_ZONE_BAD, outline="", tags=t)
+        c.create_arc(*box, start=90 - pan - fov, extent=2 * fov, style="pieslice", fill="#4A2E14",
+                     outline="", tags=t)
+        c.create_arc(*ring, start=-45, extent=270, style="arc", outline=PTZ.C_LIM_OK, width=4, tags=t)
+        c.create_arc(*ring, start=225, extent=90, style="arc", outline=PTZ.C_LIM_BAD, width=4, tags=t)
+        c.create_line(px, cy - R + 5, px, cy - R + 11, fill=C_MUTED, tags=t)   # 0° = frente
+        a = math.radians(90 - pan)
+        c.create_line(px, cy, px + (R - 6) * math.cos(a), cy - (R - 6) * math.sin(a), fill=col_x, width=3,
+                      arrow="last", arrowshape=(8, 9, 3), tags=t)
+        c.create_oval(px - 4, cy - 4, px + 4, cy + 4, fill=C_TEXT, outline="", tags=t)
+
+        # inclinacion: semicirculo de -90° (suelo) a +90° (cielo), con los limites del tilt
+        box = (tx - R, cy - R, tx + R, cy + R)
+        ring = (tx - R + 2, cy - R + 2, tx + R - 2, cy + R - 2)
+        lo, hi = p.y_lim
+        zones = [z for z in ((-90, lo + 90, PTZ.C_ZONE_BAD, PTZ.C_LIM_BAD),
+                             (lo, hi - lo, PTZ.C_ZONE_OK, PTZ.C_LIM_OK),
+                             (hi, 90 - hi, PTZ.C_ZONE_BAD, PTZ.C_LIM_BAD)) if z[1] > 0]
+        for start, extent, fill, _ in zones:
+            c.create_arc(*box, start=start, extent=extent, style="pieslice", fill=fill, outline="", tags=t)
+        c.create_arc(*box, start=tilt - fov, extent=2 * fov, style="pieslice", fill="#173246",
+                     outline="", tags=t)
+        for start, extent, _, edge in zones:      # el borde encima del cono: los limites siempre se ven
+            c.create_arc(*ring, start=start, extent=extent, style="arc", outline=edge, width=4, tags=t)
+        c.create_line(tx, cy, tx + R - 4, cy, fill=C_MUTED, dash=(2, 3), tags=t)   # horizonte
+        a = math.radians(tilt)
+        c.create_line(tx, cy, tx + (R - 6) * math.cos(a), cy - (R - 6) * math.sin(a), fill=col_y, width=3,
+                      arrow="last", arrowshape=(8, 9, 3), tags=t)
+        c.create_oval(tx - 4, cy - 4, tx + 4, cy + 4, fill=C_TEXT, outline="", tags=t)
+        c.tag_raise("hud_dial", self._hud["box"])
+
+    def hud_values(self):
+        """Lo que muestra el panel: {fila: (texto, color)}."""
+        p, g = self.ptz, self.cam
+        now = time.monotonic()
+        out = {}
+        cam = g.cam
+        f = g._shown if cam is not None else None
+        if cam is None:
+            for name in ("Red", "FPS", "Exposición", "Ganancia"):
+                out[name] = ("—", C_MUTED)
         else:
-            self._speed_step(+1 if name == "fast" else -1)
-
-    def _hud_release(self, _e=None):
-        for o, _, fill in self._btns.values():
-            self.cam.canvas.itemconfigure(o, fill=fill)
-        if self.ptz is not None:
-            for axis in "XY":
-                self.ptz.jog_stop(axis, "mouse")
+            st = cam.stats()
+            if self._rate is None or now - self._rate[0] >= 1.0:
+                if self._rate is not None:
+                    self._mbps = max(0.0, (st["bytes"] - self._rate[1]) * 8 / (now - self._rate[0]) / 1e6)
+                self._rate = (now, st["bytes"])
+            seq = f.seq if f is not None else None
+            if seq != self._seq[0]:
+                self._seq = (seq, now)
+            stalled = now - self._seq[1] > 2.5          # sin cuadros nuevos: 0 fps, no el ultimo valor
+            out["Red"] = ("…", C_MUTED) if self._mbps is None else (
+                "%.0f Mbit/s" % (0.0 if stalled else self._mbps), C_TEXT)
+            out["FPS"] = ("%.1f" % (0.0 if stalled else st["fps"]), C_WARN if stalled else C_TEXT)
+            if f is None:
+                out["Exposición"] = out["Ganancia"] = ("…", C_MUTED)
+            else:
+                out["Exposición"] = (CAM.fmt_exp(f.exposure_us) + (" auto" if f.auto_exposure else ""), C_TEXT)
+                out["Ganancia"] = ("%d%s" % (f.gain, " auto" if f.auto_gain else ""), C_TEXT)
+        if p.link.connected and p.pong_ok:
+            out["Velocidad"] = ("%g °/s" % p.speed_var.get(), C_TEXT)
+        else:
+            out["Velocidad"] = ("sin montura", C_WARN)
+        return out
 
     def _hud_tick(self):
         if not self.fullscreen or not self._hud:
             return
         p, c, h = self.ptz, self.cam.canvas, self._hud
         try:
+            vals = self.hud_values()
+            for name, (_, vt) in zip(self.HUD_ROWS, h["rows"]):
+                txt, color = vals[name]
+                c.itemconfigure(vt, text=txt, fill=color)
             c.itemconfigure(h["pan"], text="%+.1f°" % PTZ.us_to_deg(p.cur["X"], "X"))
             c.itemconfigure(h["tilt"], text="%+.1f°" % PTZ.us_to_deg(p.cur["Y"], "Y"))
-            ok = p.link.connected and p.pong_ok
-            moving = any(p.att[a] and p.cur[a] != p.tgt[a] for a in "XY")
-            c.itemconfigure(h["info"], fill=C_OK if ok else C_WARN, text="%.1f °/s  ·  montura %s%s" % (
-                p.speed_var.get(), "conectada" if ok else "sin conexión", "  ·  moviendo" if moving else ""))
+            self._hud_dials()
             c.tag_raise(HUD)
         except tk.TclError:
             return
@@ -1030,6 +1162,7 @@ class SelfTest:
 
     def attach(self, win):
         self.win = win
+        free_closed_windows()            # la ventana anterior ya no la sostiene la prueba
         win.root.after(400, lambda: self._tick(win))
 
     def check(self, name, ok, detail=""):
@@ -1147,6 +1280,9 @@ class SelfTest:
             yield from self.wait(lambda: p.pong_ok, 6)
         yield from self.sleep(0.6)
         self.check("diales de los ejes dibujados", bool(p.dial_x.find_all()) and bool(p.dial_y.find_all()))
+        self.check("iconos en los botones y en la ventana", bool(str(p.find_btn.cget("image")))
+                   and bool(str(p.conn_btn.cget("image"))) and any(k[0] == "logo" for k in w.root.__dict__.get("_ufo_icons", {})),
+                   "%s / %s" % (p.find_btn.cget("image"), p.conn_btn.cget("image")))
         p.port_cb.focus_force()             # como si el usuario hubiera usado la lista Puerto
         yield from self.sleep(0.2)
         self.click(p.dial_x, 40, 40)
@@ -1209,24 +1345,24 @@ class SelfTest:
         s0 = g._shown.seq if g._shown else -1
         ok = yield from self.wait(lambda: g._shown is not None and g._shown.seq > s0 + 5, 4)
         self.check("el video sigue en pantalla completa", ok)
-        self.check("datos de la montura sobre la imagen", bool(c.find_withtag(HUD))
-                   and c.itemcget(w._hud["pan"], "text").endswith("°"), c.itemcget(w._hud["pan"], "text"))
+        yield from self.sleep(1.5)                 # la red se mide cada segundo
+        vals = w.hud_values()
+        self.check("panel: diales de los dos ejes", len(c.find_withtag("hud_dial")) >= 10
+                   and c.itemcget(w._hud["pan"], "text").endswith("°")
+                   and c.itemcget(w._hud["tilt"], "text").endswith("°"),
+                   "%s / %s" % (c.itemcget(w._hud["pan"], "text"), c.itemcget(w._hud["tilt"], "text")))
+        mbps = vals["Red"][0].split()[0]
+        self.check("panel: red, FPS, exposición, ganancia y velocidad",
+                   mbps.replace(".", "").isdigit() and float(mbps) > 0 and float(vals["FPS"][0]) > 0
+                   and vals["Exposición"][0][0].isdigit() and vals["Ganancia"][0][0].isdigit()
+                   and vals["Velocidad"][0].endswith("°/s"),
+                   "  ·  ".join("%s %s" % (k, v[0]) for k, v in vals.items()))
+        bx = c.bbox(w._hud["box"])
+        area = (bx[2] - bx[0]) * (bx[3] - bx[1]) / float(c.winfo_width() * c.winfo_height())
+        self.check("el panel tapa poco la imagen", area < 0.06 and bx[0] >= 0 and bx[3] <= c.winfo_height(),
+                   "%dx%d px, %.1f %% de la pantalla" % (bx[2] - bx[0], bx[3] - bx[1], 100 * area))
+        self.check("sobre la imagen solo va el panel", c.itemcget(g.overlay, "state") == "hidden")
         yield from self._jog_by_key("flecha arriba mueve Y en pantalla completa", c, p, "Up", "Y")
-
-        o = w._btns["left"][0]
-        x1, y1, x2, y2 = c.coords(o)
-        bx, by = int((x1 + x2) / 2), int((y1 + y2) / 2)
-        x0 = p.cur["X"]
-        c.event_generate("<Motion>", x=bx, y=by, when="tail")
-        c.event_generate("<ButtonPress-1>", x=bx, y=by, when="tail")
-        moved = yield from self.wait(lambda: p.cur["X"] != x0, 3)
-        yield from self.sleep(0.3)
-        c.event_generate("<ButtonRelease-1>", x=bx, y=by, when="tail")
-        yield from self.sleep(0.6)
-        v1 = p.cur["X"]
-        yield from self.sleep(0.4)
-        self.check("botón ◀ sobre la imagen mueve X y frena al soltar",
-                   moved and p.cur["X"] == v1 and p.jogging["X"] == 0, "X %d -> %d us" % (x0, p.cur["X"]))
 
         sp0 = p.speed_var.get()
         self.key(c, "plus")
@@ -1241,7 +1377,8 @@ class SelfTest:
         ok = yield from self.wait(lambda: not w.fullscreen, 3)
         yield from self.sleep(1.0)
         self.check("Esc vuelve a la ventana con los paneles", ok and w.header.winfo_ismapped()
-                   and w.ptz_box.winfo_ismapped() and g.side.winfo_ismapped() and not c.find_withtag(HUD))
+                   and w.ptz_box.winfo_ismapped() and g.side.winfo_ismapped() and not c.find_withtag(HUD)
+                   and c.itemcget(g.overlay, "state") == "normal")
         p.center()
         yield from self.wait(lambda: self._settled(p, "X") and self._settled(p, "Y"), 6)
 
@@ -1283,13 +1420,17 @@ def main(argv=None):
                 menu = Menu(load_cfg().get("last_mode"), test)
                 menu.root.mainloop()
                 mode = menu.choice
+                menu = None
+                free_closed_windows()
                 if mode is None:
                     break
             win = ModeWindow(mode, host, test)
             if a.fullscreen and mode == "full" and test is None:
                 win.root.after(1500, lambda w=win: w.set_fullscreen(True))
             win.root.mainloop()
-            if win.next != "menu":
+            nxt, win = win.next, None
+            free_closed_windows()
+            if nxt != "menu":
                 break
             mode = None
     finally:
