@@ -11,7 +11,8 @@ Modos:
                        pantalla completa: un panel chico muestra hacia donde
                        apunta la montura (con sus limites), la red, los FPS,
                        la exposicion, la ganancia y la velocidad; la montura se
-                       sigue moviendo con las flechas o el mando. Esc o doble
+                       sigue moviendo con las flechas o el mando. La lupa del
+                       panel (o Z) muestra el centro ampliado. Esc o doble
                        clic para salir.
 
 No modifica las interfaces existentes: usa scripts/ptz_gui.py y
@@ -56,7 +57,7 @@ import ptz_gui as PTZ  # noqa: E402
 from asicam_client import discover  # noqa: E402
 
 APP = "UFOMOUNT"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 CONFIG_PATH = Path.home() / ".ufomount_app.json"
 PTZ_PORT = 5000
 CAM_CTRL_PORT = 5300
@@ -574,6 +575,12 @@ class ModeWindow:
         self.cam = None              # AsiCamGui
         self.fullscreen = False
         self._hud = {}
+        self.zoom_on = False         # cuadro de zoom del centro (pantalla completa)
+        self._zoom_want = False      # se recuerda al volver a pantalla completa
+        self._zoom = {}
+        self._zoom_i = self.ZOOM_LEVELS.index(4)
+        self._zoom_photo = None
+        self._zoom_seen = None
         self._btns = {}
         self._ptz_probing = False    # hay una prueba de conexion de la montura en curso
         r = self.root = tk.Tk()
@@ -759,6 +766,9 @@ class ModeWindow:
         for seq, step in (("<KeyPress-plus>", 1), ("<KeyPress-KP_Add>", 1),
                           ("<KeyPress-minus>", -1), ("<KeyPress-KP_Subtract>", -1)):
             r.bind(seq, lambda e, s=step: self._speed_key(e, s))
+        for seq in ("<KeyPress-z>", "<KeyPress-Z>"):
+            r.bind(seq, self._zoom_key)
+        c.bind("<MouseWheel>", self._zoom_wheel, add="+")
         # la montura no depende de la camara: se conecta aunque la Pi no tenga camara, y
         # la camara se reintenta sola (asi conecta si se enchufa despues)
         self.want = bool(self.host_var.get().strip())
@@ -925,9 +935,12 @@ class ModeWindow:
             self._hud_create()
             self.cam.canvas.focus_set()
             self._hud_tick()
+            if self._zoom_want:
+                self.set_zoom(True)
         else:
             self.fullscreen = False
             r.attributes("-fullscreen", False)
+            self.zoom_on = False
             self._hud_destroy()
             self.cam.canvas.itemconfigure(self.cam.overlay, state="normal")
             self.header.grid()
@@ -939,6 +952,9 @@ class ModeWindow:
                 r.after(50, lambda: self.paned.sash_place(0, *self._sash))
 
     def _double_click(self, _e):
+        c = self.cam.canvas
+        if HUD in c.gettags("current"):      # doble clic sobre la lupa o el zoom: no sale
+            return
         self.set_fullscreen(not self.fullscreen)
 
     # Panel de pantalla completa (abajo a la izquierda, chico): hacia donde apunta la
@@ -946,7 +962,9 @@ class ModeWindow:
     # ganancia y velocidad. Lo demas no se dibuja sobre la imagen.
     HUD_R = 34                    # radio de los diales
     HUD_ROWS = ("Red", "FPS", "Exposición", "Ganancia", "Velocidad")
-    HELP = "Esc o doble clic: salir   ·   Flechas o mando: mover   ·   Espacio: STOP   ·   + / −: velocidad"
+    HELP = ("Esc o doble clic: salir   ·   Flechas o mando: mover   ·   Espacio: STOP   ·   "
+            "+ / −: velocidad   ·   Z o lupa: zoom")
+    LUPA = 34                     # lado del boton de la lupa
 
     def _hud_create(self):
         c = self.cam.canvas
@@ -961,8 +979,14 @@ class ModeWindow:
         h["rows"] = [(text(text=name, fill=C_MUTED, font=("Segoe UI", 9), anchor="w"),
                       text(text="—", fill=C_MUTED, font=("Consolas", 11, "bold"), anchor="w"))
                      for name in self.HUD_ROWS]
+        h["lupa_bg"] = c.create_rectangle(0, 0, 0, 0, fill=C_PANEL2, outline=C_LINE, width=1,
+                                          tags=(HUD, "lupa"))
+        h["lupa"] = c.create_image(0, 0, image=icons.get(c, "zoom", size=20), tags=(HUD, "lupa"))
+        c.tag_bind("lupa", "<ButtonPress-1>", lambda e: self.set_zoom(not self.zoom_on))
+        c.tag_bind("lupa", "<Enter>", lambda e: c.configure(cursor="hand2"))
+        c.tag_bind("lupa", "<Leave>", lambda e: c.configure(cursor=""))
         h["help_bg"] = c.create_rectangle(0, 0, 0, 0, fill=C_HUD, outline="", tags=(HUD, "hud_help"))
-        h["help"] = c.create_text(0, 0, text=self.HELP, fill=C_TEXT, font=("Segoe UI", 10), anchor="n",
+        h["help"] = c.create_text(0, 0, text=self.HELP, fill=C_TEXT, font=("Segoe UI", 10), anchor="s",
                                   tags=(HUD, "hud_help"))
         self._rate = None             # (t, bytes) para medir la red
         self._mbps = None
@@ -988,8 +1012,13 @@ class ModeWindow:
         cy = y0 + pad + R + 2
         lx = tx + R + 26                  # columna de datos
         vx = lx + 80
-        x1 = vx + 104
+        bx = vx + 100                     # la lupa, a la derecha de los datos
+        x1 = bx + self.LUPA + pad
         c.coords(h["box"], x0, y0, x1, y0 + height)
+        by = y0 + (height - self.LUPA) / 2
+        c.coords(h["lupa_bg"], bx, by, bx + self.LUPA, by + self.LUPA)
+        c.coords(h["lupa"], bx + self.LUPA / 2, by + self.LUPA / 2)
+        self._lupa_paint()
         c.coords(h["pan"], px, cy + R + 8)
         c.coords(h["tilt"], tx + R / 2, cy + R + 8)
         step = (height - 2 * pad) / len(self.HUD_ROWS)
@@ -999,11 +1028,13 @@ class ModeWindow:
             c.coords(vt, vx, y)
         self._hud_geo = (px, tx, cy)
         if c.find_withtag("hud_help"):
-            c.coords(h["help"], w / 2, 14)
+            c.coords(h["help"], (x1 + w) / 2, ht - 22)   # abajo, junto al panel: arriba va el zoom
             bx = c.bbox(h["help"])
             if bx:
                 c.coords(h["help_bg"], bx[0] - 12, bx[1] - 6, bx[2] + 12, bx[3] + 6)
         self._hud_dials()
+        if self.zoom_on:
+            self._zoom_place()
 
     def _hud_dials(self):
         """Los dos diales, en chico: giro visto desde arriba e inclinacion vista de costado.
@@ -1103,6 +1134,141 @@ class ModeWindow:
         except tk.TclError:
             return
         self.root.after(100, self._hud_tick)
+
+    # Cuadro de zoom: el centro de la imagen ampliado, arriba a la derecha, en un cuarto de la
+    # pantalla (sin tapar el centro ni el panel). Se prende con la lupa del panel o la tecla Z;
+    # la rueda del raton o un clic sobre el cuadro cambian el aumento.
+    ZOOM_LEVELS = (2, 3, 4, 6, 8)    # pixeles de pantalla por pixel del sensor
+
+    def set_zoom(self, on):
+        on = bool(on) and self.fullscreen and bool(self._hud)
+        if not self.fullscreen:
+            return
+        self._zoom_want = on
+        if on == self.zoom_on:
+            return
+        self.zoom_on = on
+        self.cam.canvas.delete("zoom")
+        self._zoom, self._zoom_photo, self._zoom_seen = {}, None, None
+        if on:
+            self._zoom_create()
+            self._zoom_tick()
+        self._lupa_paint()
+
+    def _zoom_key(self, e):
+        if self.fullscreen and not isinstance(e.widget, (tk.Entry, tk.Spinbox, ttk.Combobox)):
+            self.set_zoom(not self.zoom_on)
+
+    def _zoom_step(self, step):
+        i = max(0, min(len(self.ZOOM_LEVELS) - 1, self._zoom_i + step))
+        if i != self._zoom_i:
+            self._zoom_i = i
+            self._zoom_seen = None            # redibuja ya con el aumento nuevo
+
+    def _zoom_wheel(self, e):
+        if self.zoom_on and "zoom" in self.cam.canvas.gettags("current"):
+            self._zoom_step(1 if e.delta > 0 else -1)
+
+    def _lupa_paint(self):
+        h, c = self._hud, self.cam.canvas
+        if h.get("lupa_bg"):
+            c.itemconfigure(h["lupa_bg"], fill="#1D3A4E" if self.zoom_on else C_PANEL2,
+                            outline=C_ACC if self.zoom_on else C_LINE, width=2 if self.zoom_on else 1)
+
+    def zoom_box(self):
+        """Caja del cuadro de zoom: arriba a la derecha, la mitad del ancho y del alto de la
+        pantalla menos un margen, asi deja libre el centro (lo que se esta ampliando)."""
+        c = self.cam.canvas
+        cw, ch = c.winfo_width(), c.winfo_height()
+        m = 16
+        x1, y0 = cw - m, m
+        return x1 - (cw // 2 - 40), y0, x1, y0 + (ch // 2 - 40)
+
+    def _zoom_create(self):
+        c, z = self.cam.canvas, self._zoom
+        t = (HUD, "zoom")
+        z["bg"] = c.create_rectangle(0, 0, 0, 0, fill="#000000", outline="", tags=t)
+        z["img"] = c.create_image(0, 0, anchor="center", tags=t)
+        z["none"] = c.create_text(0, 0, text="sin imagen", fill=C_MUTED, font=("Segoe UI", 11), tags=t)
+        z["cross"] = [c.create_line(0, 0, 0, 0, fill=C_ACC, width=1, tags=t) for _ in range(4)]
+        z["edge"] = c.create_rectangle(0, 0, 0, 0, outline=C_ACC, width=2, tags=t)
+        z["label_bg"] = c.create_rectangle(0, 0, 0, 0, fill=C_HUD, outline="", tags=t)
+        z["label"] = c.create_text(0, 0, text="", fill=C_TEXT, font=("Segoe UI", 10, "bold"), anchor="nw",
+                                   tags=t)
+        c.tag_bind("zoom", "<ButtonPress-1>", lambda e: self._zoom_click())
+        self._zoom_place()
+
+    def _zoom_click(self):
+        """Clic sobre el cuadro: siguiente aumento (despues del mayor vuelve al menor)."""
+        self._zoom_i = (self._zoom_i + 1) % len(self.ZOOM_LEVELS)
+        self._zoom_seen = None
+
+    def _zoom_place(self):
+        z, c = self._zoom, self.cam.canvas
+        if not z:
+            return
+        x0, y0, x1, y1 = self.zoom_box()
+        mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+        c.coords(z["bg"], x0, y0, x1, y1)
+        c.coords(z["edge"], x0, y0, x1, y1)
+        c.coords(z["img"], mx, my)
+        c.coords(z["none"], mx, my)
+        gap, ln = 8, 18                      # cruz del centro con hueco, para no tapar el objeto
+        for line, (dx, dy) in zip(z["cross"], ((-1, 0), (1, 0), (0, -1), (0, 1))):
+            c.coords(line, mx + dx * gap, my + dy * gap, mx + dx * (gap + ln), my + dy * (gap + ln))
+        c.coords(z["label"], x0 + 10, y0 + 7)
+        self._zoom_seen = None
+
+    def zoom_factor(self):
+        """Aumento respecto de la imagen grande (lo que ve el usuario), no del sensor."""
+        k = self.ZOOM_LEVELS[self._zoom_i]
+        v = self.cam._view
+        scale = (v[3] / float(v[2])) if v else 1.0     # pixeles de pantalla por pixel del sensor
+        return k / scale
+
+    def _zoom_render(self):
+        g, c, z = self.cam, self.cam.canvas, self._zoom
+        f = g._shown if g.cam is not None else None
+        k = self.ZOOM_LEVELS[self._zoom_i]
+        c.itemconfigure(z["label"], text="Zoom ×%g   ·   rueda o clic: cambiar" % round(self.zoom_factor(), 1))
+        bb = c.bbox(z["label"])
+        if bb:
+            c.coords(z["label_bg"], bb[0] - 6, bb[1] - 3, bb[2] + 6, bb[3] + 3)
+        if f is None:
+            c.itemconfigure(z["img"], image="")
+            c.itemconfigure(z["none"], state="normal")
+            self._zoom_photo = None
+            return
+        x0, y0, x1, y1 = self.zoom_box()
+        img = f.image
+        h, w = img.shape[:2]
+        sw, sh = max(1, min(w, (x1 - x0) // k)), max(1, min(h, (y1 - y0) // k))
+        sx, sy = (w - sw) // 2, (h - sh) // 2
+        sub = img[sy:sy + sh, sx:sx + sw]
+        raw16 = sub.dtype != CAM.np.uint8
+        if raw16:
+            sub = sub >> 4                  # 12 bits reales, como la imagen grande
+        disp = g._lut(sub[::2, ::2], raw16)[sub]   # contraste del recorte: se ve mejor lo chico
+        data = b"P5\n%d %d\n255\n" % (sw, sh) + CAM.np.ascontiguousarray(disp).tobytes()
+        photo = tk.PhotoImage(master=c, data=data, format="PPM")
+        if k > 1:
+            photo = photo.zoom(k)
+        c.itemconfigure(z["img"], image=photo)
+        c.itemconfigure(z["none"], state="hidden")
+        self._zoom_photo = photo
+
+    def _zoom_tick(self):
+        if not self.zoom_on or not self._zoom:
+            return
+        try:
+            f = self.cam._shown if self.cam.cam is not None else None
+            key = (id(f), self._zoom_i, self.cam._view)
+            if key != self._zoom_seen:
+                self._zoom_seen = key
+                self._zoom_render()
+        except tk.TclError:
+            return
+        self.root.after(30, self._zoom_tick)
 
     def _speed_step(self, step):
         vals = [v for _, v in PTZ.SPEED_PRESETS]
@@ -1362,6 +1528,45 @@ class SelfTest:
         self.check("el panel tapa poco la imagen", area < 0.06 and bx[0] >= 0 and bx[3] <= c.winfo_height(),
                    "%dx%d px, %.1f %% de la pantalla" % (bx[2] - bx[0], bx[3] - bx[1], 100 * area))
         self.check("sobre la imagen solo va el panel", c.itemcget(g.overlay, "state") == "hidden")
+
+        # lupa -> cuadro de zoom del centro
+        lb = c.bbox(w._hud["lupa_bg"])
+        self.check("la lupa está en el panel", lb is not None and bx[0] <= lb[0] and lb[2] <= bx[2]
+                   and bx[1] <= lb[1] and lb[3] <= bx[3])
+        c.event_generate("<Motion>", x=(lb[0] + lb[2]) // 2, y=(lb[1] + lb[3]) // 2, when="tail")
+        self.click(c, (lb[0] + lb[2]) // 2, (lb[1] + lb[3]) // 2)
+        ok = yield from self.wait(lambda: w.zoom_on and w._zoom_photo is not None, 3)
+        zx0, zy0, zx1, zy1 = w.zoom_box()
+        cw, ch = c.winfo_width(), c.winfo_height()
+        zarea = (zx1 - zx0) * (zy1 - zy0) / float(cw * ch)
+        free = zx0 > cw / 2 and zy1 < ch / 2 and (zy1 < bx[1] or zx0 > bx[2])
+        self.check("lupa: zoom del centro en ~1/4 de pantalla", ok and 0.18 < zarea < 0.27 and free,
+                   "%dx%d px, %.0f %% de la pantalla" % (zx1 - zx0, zy1 - zy0, 100 * zarea))
+        ph = w._zoom_photo
+        k = w.ZOOM_LEVELS[w._zoom_i]
+        sw = g._shown.image.shape[1]
+        self.check("el zoom muestra el centro ampliado", ph is not None and ph.width() > 0.8 * (zx1 - zx0)
+                   and ph.width() <= zx1 - zx0 and ph.width() // k < sw and w.zoom_factor() > 1,
+                   "×%g, recorte %dx%d del sensor" % (w.zoom_factor(), ph.width() // k, ph.height() // k))
+        s0 = w._zoom_seen
+        ok = yield from self.wait(lambda: w._zoom_seen is not None and w._zoom_seen[0] != s0[0], 3)
+        self.check("el zoom sigue al video", ok)
+        f0 = w.zoom_factor()
+        mx, my = (zx0 + zx1) // 2, (zy0 + zy1) // 2
+        c.event_generate("<Motion>", x=mx, y=my + 60, when="tail")
+        yield from self.sleep(0.2)
+        c.event_generate("<MouseWheel>", x=mx, y=my + 60, delta=120, when="tail")
+        yield from self.sleep(0.3)
+        f1 = w.zoom_factor()
+        self.click(c, mx, my + 60)
+        yield from self.sleep(0.3)
+        self.check("rueda y clic cambian el aumento", f1 > f0 and w.zoom_factor() != f1,
+                   "×%g -> ×%g -> ×%g" % (f0, f1, w.zoom_factor()))
+        self.key(c, "z")
+        ok = yield from self.wait(lambda: not w.zoom_on and not c.find_withtag("zoom"), 2)
+        self.key(c, "z")
+        ok2 = yield from self.wait(lambda: w.zoom_on and c.find_withtag("zoom"), 2)
+        self.check("la tecla Z apaga y prende el zoom", ok and ok2)
         yield from self._jog_by_key("flecha arriba mueve Y en pantalla completa", c, p, "Up", "Y")
 
         sp0 = p.speed_var.get()
@@ -1378,7 +1583,7 @@ class SelfTest:
         yield from self.sleep(1.0)
         self.check("Esc vuelve a la ventana con los paneles", ok and w.header.winfo_ismapped()
                    and w.ptz_box.winfo_ismapped() and g.side.winfo_ismapped() and not c.find_withtag(HUD)
-                   and c.itemcget(g.overlay, "state") == "normal")
+                   and c.itemcget(g.overlay, "state") == "normal" and not w.zoom_on)
         p.center()
         yield from self.wait(lambda: self._settled(p, "X") and self._settled(p, "Y"), 6)
 

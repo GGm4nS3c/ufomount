@@ -62,14 +62,16 @@ los límites del tilt).
 ## Control por mando
 
 Con `pygame` instalado, la GUI lee un mando (probado con el Nintendo Switch
-Pro Controller por USB; también sirven Xbox, PlayStation y genéricos) y
-**sigue funcionando con la ventana en segundo plano**.
+Pro Controller por USB; también sirven Xbox, PlayStation (DualShock 4 por
+Bluetooth o cable) y genéricos) y **sigue funcionando con la ventana en segundo plano**.
+Por Bluetooth, emparejado no basta: el mando tiene que estar **conectado** (en el de PS4,
+botón PS y la luz fija).
 
 | Mando | Acción |
 |---|---|
 | Palanca izquierda | Mueve pan/tilt; cuanto más se inclina, más rápido (hasta la velocidad elegida en la GUI) |
 | Palanca derecha | Igual, pero a un 25 % de esa velocidad (ajuste fino) |
-| B | STOP |
+| B (○ en PS4) | STOP |
 | ZL / ZR (L2 / R2) | Preset de velocidad anterior / siguiente (Fino, Normal, Avión) |
 
 Al soltar la palanca el eje se detiene. Respeta los límites del tilt; en

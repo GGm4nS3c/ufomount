@@ -27,7 +27,7 @@ BG = "#14191F"
 PANEL = "#232C34"
 
 NAMES = ["search", "plug", "unplug", "direct", "fullscreen", "home", "refresh", "play", "stop",
-         "close", "camera", "folder", "target", "go", "check", "undo", "logo"]
+         "close", "camera", "folder", "target", "go", "check", "undo", "zoom", "logo"]
 
 
 def rgba(color, alpha=1.0):
@@ -230,6 +230,9 @@ def shapes(name, color=TEXT):
     if name == "undo":
         return [Circle(8.5, 9, 5.2, c, w=W, a0=-90, a1=130), Line(3, 14.2, 8.5, 14.2, W, c),
                 Poly([(0.6, 6.3), (5.8, 3.2), (6.4, 9.2)], c)]
+    if name == "zoom":         # lupa con un +: ampliar
+        return [Circle(6.5, 6.5, 4.6, c, w=W), Line(9.9, 9.9, 14.4, 14.4, 2.3, c),
+                Line(4.4, 6.5, 8.6, 6.5, 1.5, c), Line(6.5, 4.4, 6.5, 8.6, 1.5, c)]
     if name == "logo":
         return _logo()
     raise KeyError(name)

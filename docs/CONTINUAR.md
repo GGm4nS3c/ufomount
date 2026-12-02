@@ -60,7 +60,7 @@ python app/ufomount.py --simulate --selftest
 python app/test_direct.py
 ```
 
-Deben dar `27 pruebas, 0 fallas` y `0 fallas`. Compilar:
+Deben dar `33 pruebas, 0 fallas` y `0 fallas`. Compilar:
 
 ```bash
 python -m PyInstaller --noconfirm --onefile --windowed --name Ufomount --icon app/ufomount.ico --paths scripts --paths asicam/pc --paths app app/ufomount.py

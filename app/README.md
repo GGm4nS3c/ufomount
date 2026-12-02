@@ -63,17 +63,29 @@ de una pantalla 1080p):
 | FPS | Cuadros por segundo recibidos (0 si dejan de llegar) |
 | Exposición, Ganancia | Los valores del último cuadro (*auto* si están en automático) |
 | Velocidad | La de la montura en °/s, o *sin montura* si no está conectada |
+| Lupa | Prende y apaga el cuadro de zoom |
 
 Las agujas se ponen grises si la montura no contesta. La montura se sigue manejando:
 
 | Acción | Cómo |
 |---|---|
 | Mover | flechas del teclado o mando |
-| Parar | Espacio o B del mando |
+| Parar | Espacio, o B del mando (○ en el de PS4) |
 | Velocidad | `+` / `−` (Fino 2 °/s, Normal 8 °/s, Avión 25 °/s) |
+| Zoom | lupa del panel o tecla `Z` |
+| Más o menos aumento | rueda del ratón sobre el zoom; un clic pasa al siguiente |
 | Salir | Esc o doble clic en la imagen |
 
-Al entrar, una línea arriba recuerda estas teclas y se va a los 6 segundos.
+Al entrar, una línea abajo recuerda estas teclas y se va a los 6 segundos.
+
+### Zoom del centro
+
+La **lupa** del panel abre un cuadro arriba a la derecha, de un cuarto de la pantalla, con el
+centro de la imagen ampliado: si aparece algo en el centro, se ve grande sin perder la vista
+completa. Tiene una cruz en el medio, se actualiza con cada cuadro y estira el contraste del
+recorte, así un objeto chico o tenue se distingue mejor. El aumento va de ×2 a ×8 píxeles del
+sensor (el rótulo dice cuánto es respecto de la imagen grande). El cuadro no tapa el centro ni
+el panel, y si estaba prendido vuelve a aparecer al entrar otra vez a pantalla completa.
 
 ## Uso
 
@@ -118,9 +130,10 @@ hay puertos COM.
 python app/ufomount.py --simulate --selftest
 ```
 
-Recorre el menú y los tres modos como un usuario (27 pruebas): conexión, iconos, foco del teclado,
+Recorre el menú y los tres modos como un usuario (33 pruebas): conexión, iconos, foco del teclado,
 flechas, doble clic a pantalla completa, video y panel en pantalla completa (diales, red, FPS,
-exposición, ganancia, velocidad y cuánto tapa), velocidad, Esc. Sin
+exposición, ganancia, velocidad y cuánto tapa), zoom del centro (lupa, tamaño, aumento, tecla Z),
+velocidad, Esc. Sin
 `--simulate` se prueba contra la Pi real: **mueve los servos** un poco y los deja centrados.
 
 ## Ejecutable
