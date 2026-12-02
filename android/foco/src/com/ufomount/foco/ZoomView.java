@@ -156,13 +156,18 @@ public class ZoomView extends View {
         }
         if (!overlay.isEmpty()) {
             float pad = text.getTextSize() * 0.4f;
-            float tw = text.measureText(overlay);
-            c.drawRect(0, 0, tw + 2 * pad, text.getTextSize() + 2 * pad, shade);
-            c.drawText(overlay, pad, text.getTextSize() + pad * 0.6f, text);
+            float lh = text.getTextSize() * 1.25f;
+            String[] lines = overlay.split("\n");
+            float tw = 0;
+            for (String l : lines) tw = Math.max(tw, text.measureText(l));
+            c.drawRect(0, 0, tw + 2 * pad, lh * (lines.length - 1) + text.getTextSize() + 2 * pad, shade);
+            for (int i = 0; i < lines.length; i++) {
+                c.drawText(lines[i], pad, text.getTextSize() + pad * 0.6f + i * lh, text);
+            }
         }
-        if (bmp != null && scale > 1.01f) {
+        if (bmp != null && scale > 1.01f) {    // abajo a la izquierda: a la derecha va la cruz
             String z = String.format("zoom x%.1f", scale * fit());
-            c.drawText(z, w - text.measureText(z) - 8, h - 8, text);
+            c.drawText(z, 8, h - 8, text);
         }
         if (onDrawn != null) onDrawn.run();
     }

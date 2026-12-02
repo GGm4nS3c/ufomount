@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -14,7 +15,9 @@ import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -22,6 +25,7 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -30,7 +34,9 @@ import com.ufomount.foco.core.AsiCamLink;
 import com.ufomount.foco.core.Discovery;
 import com.ufomount.foco.core.Focus;
 import com.ufomount.foco.core.Frame;
+import com.ufomount.foco.core.Jogger;
 import com.ufomount.foco.core.MiniJson;
+import com.ufomount.foco.core.Mount;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -40,8 +46,9 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** UFOMOUNT Foco: encuentra la camara de la Raspberry y ayuda a enfocarla desde el telefono. */
-public class MainActivity extends Activity implements AsiCamLink.Listener {
+/** UFOMOUNT Foco: encuentra la camara de la Raspberry, ayuda a enfocarla desde el telefono y
+ *  mueve la montura con una cruz sobre la imagen. Con el telefono girado, pantalla completa. */
+public class MainActivity extends Activity implements AsiCamLink.Listener, Jogger.Listener {
     // los colores de las interfaces del PC
     static final int C_BG = 0xFF14191F;
     static final int C_PANEL2 = 0xFF232C34;
@@ -86,6 +93,16 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
     private CheckBox gainAuto;
     private ZoomView view;
     private FocusBar bar;
+    private DpadView dpad;
+    private FrameLayout stage;                 // la imagen con la cruz encima
+    private LinearLayout root;
+    private final List<View> chrome = new ArrayList<>();   // lo que se oculta en pantalla completa
+    private boolean fullscreen;
+
+    // montura
+    private Jogger jogger;                     // hilo de la interfaz
+    private int speedIdx;
+    private volatile String mountText = "";
 
     // cuadros (hilo de datos)
     private final Bitmap[] bmps = new Bitmap[2];
@@ -108,11 +125,68 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
         dp = getResources().getDisplayMetrics().density;
         prefs = getSharedPreferences("foco", Context.MODE_PRIVATE);
         mode = prefs.getInt("mode", MODE_FULL);
+        speedIdx = Math.max(0, Math.min(Mount.SPEEDS.length - 1, prefs.getInt("speed", 1)));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setContentView(buildUi());
         hostEdit.setText(prefs.getString("host", ""));
         updateModeButtons();
+        updateSpeedUi();
+        dpad.setActive(false);
         view.clear("Busca la Raspberry o escribe su IP");
+        applyOrientation(getResources().getConfiguration().orientation);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        applyOrientation(c.orientation);
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && fullscreen) hideSystemBars(true);   // al volver de un dialogo o del menu
+    }
+
+    /** Telefono girado (horizontal): solo la imagen y la cruz, sin barras del sistema. */
+    private void applyOrientation(int orientation) {
+        fullscreen = orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (fullscreen) hideKeyboard();
+        for (View v : chrome) v.setVisibility(fullscreen ? View.GONE : View.VISIBLE);
+        int size = px(fullscreen ? 168 : 132);
+        FrameLayout.LayoutParams dp = (FrameLayout.LayoutParams) dpad.getLayoutParams();
+        dp.width = size;
+        dp.height = size;
+        int m = px(fullscreen ? 20 : 8);
+        dp.setMargins(m, m, m, m);
+        dpad.setLayoutParams(dp);
+        LinearLayout.LayoutParams sp = (LinearLayout.LayoutParams) stage.getLayoutParams();
+        sp.setMargins(0, fullscreen ? 0 : px(4), 0, fullscreen ? 0 : px(4));
+        stage.setLayoutParams(sp);
+        hideSystemBars(fullscreen);
+        root.requestApplyInsets();
+        root.requestLayout();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void hideSystemBars(boolean hide) {
+        Window w = getWindow();
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController c = w.getInsetsController();
+            if (c == null) return;
+            if (hide) {
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsets.Type.systemBars());
+            } else {
+                c.show(WindowInsets.Type.systemBars());
+            }
+        } else {
+            w.getDecorView().setSystemUiVisibility(hide
+                    ? View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    : 0);
+        }
     }
 
     @Override
@@ -206,7 +280,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
     }
 
     private View buildUi() {
-        final LinearLayout root = new LinearLayout(this);
+        root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
         final int pad = px(8);
@@ -220,7 +294,8 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                 int r;
                 int b;
                 if (Build.VERSION.SDK_INT >= 30) {
-                    android.graphics.Insets s = ins.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime());
+                    android.graphics.Insets s = ins.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.ime()
+                            | WindowInsets.Type.displayCutout());
                     l = s.left;
                     t = s.top;
                     r = s.right;
@@ -231,12 +306,13 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                     r = ins.getSystemWindowInsetRight();
                     b = ins.getSystemWindowInsetBottom();
                 }
-                v.setPadding(l + pad, t + pad, r + pad, b + pad);
+                int p = fullscreen ? 0 : pad;      // en pantalla completa la imagen llega al borde
+                v.setPadding(l + p, t + p, r + p, b + p);
                 return ins;
             }
         });
 
-        root.addView(text("UFOMOUNT Foco", 18, C_TEXT, true));
+        root.addView(chrome(text("UFOMOUNT Foco", 18, C_TEXT, true)));
 
         LinearLayout r1 = row();
         hostEdit = new EditText(this);
@@ -269,10 +345,10 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
             }
         });
         r1.addView(connBtn, gap(0));
-        root.addView(r1);
+        root.addView(chrome(r1));
 
         status = text("", 13, C_MUTED, false);
-        root.addView(status);
+        root.addView(chrome(status));
 
         view = new ZoomView(this);
         view.setOnDrawn(new Runnable() {
@@ -281,9 +357,30 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                 drawPending = false;
             }
         });
+        stage = new FrameLayout(this);
+        stage.addView(view, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        dpad = new DpadView(this);
+        dpad.setListener(new DpadView.Listener() {
+            @Override
+            public void onDirection(int dx, int dy) {
+                if (jogger != null) jogger.set(dx, dy);
+            }
+
+            @Override
+            public void onCenterTap() {
+                speedIdx = (speedIdx + 1) % Mount.SPEEDS.length;
+                prefs.edit().putInt("speed", speedIdx).apply();
+                updateSpeedUi();
+                if (jogger != null) jogger.setSpeed(Mount.SPEEDS[speedIdx]);
+                if (!fullscreen) setStatus("Velocidad de la montura: " + Mount.SPEED_NAMES[speedIdx] + " ("
+                        + fmtSpeed(Mount.SPEEDS[speedIdx]) + ")", C_TEXT);
+            }
+        });
+        stage.addView(dpad, new FrameLayout.LayoutParams(px(132), px(132), Gravity.BOTTOM | Gravity.END));
         LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
         vp.setMargins(0, px(4), 0, px(4));
-        root.addView(view, vp);
+        root.addView(stage, vp);
 
         LinearLayout r2 = row();
         r2.addView(text("Nitidez", 13, C_MUTED, false));
@@ -301,12 +398,14 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                 updateFocusUi();
             }
         }), gap(0));
-        root.addView(r2);
+        root.addView(chrome(r2));
 
         bar = new FocusBar(this);
-        root.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(14)));
-        root.addView(text("Gira el anillo de enfoque hasta que la nitidez llegue a su máximo (barra verde). "
-                + "Dos dedos: zoom · doble toque: acercar.", 12, C_MUTED, false));
+        root.addView(chrome(bar), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(14)));
+        root.addView(chrome(text("Gira el anillo de enfoque hasta que la nitidez llegue a su máximo (barra verde). "
+                + "Dos dedos: zoom · doble toque: acercar. Cruz de la esquina: mantén apretado un borde para "
+                + "mover la montura; el centro cambia la velocidad. Gira el teléfono: pantalla completa.",
+                12, C_MUTED, false)));
 
         LinearLayout r3 = row();
         fullBtn = button("Completa", new View.OnClickListener() {
@@ -329,7 +428,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                 view.setCross(on);
             }
         }), gap(0));
-        root.addView(r3);
+        root.addView(chrome(r3));
 
         LinearLayout r4 = row();
         expLbl = text("Exposición —", 14, C_TEXT, false);
@@ -342,7 +441,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
             }
         });
         r4.addView(expAuto, gap(0));
-        root.addView(r4);
+        root.addView(chrome(r4));
         expBar = seek(1000, new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
@@ -363,7 +462,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
             public void onStopTrackingTouch(SeekBar s) {
             }
         });
-        root.addView(expBar);
+        root.addView(chrome(expBar));
 
         LinearLayout r5 = row();
         gainLbl = text("Ganancia —", 14, C_TEXT, false);
@@ -376,7 +475,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
             }
         });
         r5.addView(gainAuto, gap(0));
-        root.addView(r5);
+        root.addView(chrome(r5));
         gainBar = seek(600, new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
@@ -396,8 +495,22 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
             public void onStopTrackingTouch(SeekBar s) {
             }
         });
-        root.addView(gainBar);
+        root.addView(chrome(gainBar));
         return root;
+    }
+
+    /** Marca una parte de la pantalla que se oculta en pantalla completa. */
+    private <T extends View> T chrome(T v) {
+        chrome.add(v);
+        return v;
+    }
+
+    static String fmtSpeed(double degPerS) {
+        return String.format("%.0f°/s", degPerS);
+    }
+
+    private void updateSpeedUi() {
+        dpad.setCenterText(fmtSpeed(Mount.SPEEDS[speedIdx]));
     }
 
     private void setStatus(String t, int color) {
@@ -619,6 +732,8 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                             fpsT0 = 0;
                             drawPending = false;
                             l.startStream(MainActivity.this);
+                            mountText = "";
+                            jogger = new Jogger(new Mount(l), Mount.SPEEDS[speedIdx], MainActivity.this);
                         }
                     });
                 } catch (final IOException e) {
@@ -687,6 +802,19 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
         Map<String, Object> orig = original;
         link = null;
         original = null;
+        final Jogger j = jogger;
+        jogger = null;
+        dpad.setActive(false);
+        mountText = "";
+        if (j != null) {
+            j.stopAll();                   // si se estaba moviendo, para ya
+            ctrl.execute(new Runnable() {  // antes de cerrar la conexion (mismo hilo, en orden)
+                @Override
+                public void run() {
+                    j.close();
+                }
+            });
+        }
         if (pendingSet != null) {
             ui.removeCallbacks(pendingSet);
             pendingSet = null;
@@ -790,8 +918,9 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
         bm.setPixels(argb, 0, w, 0, 0, w, h);
         bmpIdx ^= 1;
         final Bitmap show = bm;
+        String mt = mountText;
         final String ov = String.format("%dx%d bin%d · %s · gan %d · %.1f fps", w, h, f.bin,
-                fmtExp(f.exposureUs), f.gain, fps);
+                fmtExp(f.exposureUs), f.gain, fps) + (mt.isEmpty() ? "" : "\n" + mt);
         final boolean ae = f.autoExposure();
         final boolean ag = f.autoGain();
         final long fe = f.exposureUs;
@@ -808,6 +937,26 @@ public class MainActivity extends Activity implements AsiCamLink.Listener {
                 view.setBitmap(show, ov);
                 updateFocusUi();
                 if (ae || ag) showAuto(ae, fe, ag, fg);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ montura (hilo del jogger)
+    @Override
+    public void onMountState(final Mount.State s, final String error) {
+        final String t;
+        if (s != null) {
+            t = String.format("giro %+.1f° · inclinación %+.1f°%s", s.panDeg(), s.tiltDeg(),
+                    s.moving ? " · moviendo" : "");
+        } else {
+            t = error == null ? "sin montura en esta Raspberry" : "montura: " + error;
+        }
+        mountText = t;
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                if (jogger == null) return;
+                dpad.setActive(s != null);
             }
         });
     }

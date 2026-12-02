@@ -2,7 +2,9 @@ import com.ufomount.foco.core.AsiCamLink;
 import com.ufomount.foco.core.Discovery;
 import com.ufomount.foco.core.Focus;
 import com.ufomount.foco.core.Frame;
+import com.ufomount.foco.core.Jogger;
 import com.ufomount.foco.core.MiniJson;
+import com.ufomount.foco.core.Mount;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -13,8 +15,9 @@ import java.util.List;
 import java.util.Map;
 
 /** Prueba en el PC del nucleo de la app (el mismo codigo que corre en Android).
- *  Uso: java -cp build/desktop DesktopTest [IP o red, p. ej. 192.168.201.0]
- *  Cambia ajustes de la camara un momento y al final los deja como estaban. */
+ *  Uso: java -cp build/desktop DesktopTest [IP o red, p. ej. 192.168.201.0] [montura]
+ *  Cambia ajustes de la camara un momento y al final los deja como estaban. Con "montura"
+ *  tambien prueba la cruz: MUEVE LOS SERVOS (pensado para el simulador). */
 public class DesktopTest {
     static int total;
     static int fails;
@@ -26,8 +29,11 @@ public class DesktopTest {
                 + (detail == null || detail.isEmpty() ? "" : " - " + detail));
     }
 
+    static boolean moveMount;
+
     public static void main(String[] args) throws Exception {
         String target = args.length > 0 ? args[0] : "";
+        moveMount = args.length > 1 && "montura".equals(args[1]);
 
         System.out.println("1) JSON y redes");
         String js = "{\"a\":1,\"b\":[true,null,\"x\\\"y\"],\"c\":2.5,\"d\":{\"e\":-3}}";
@@ -50,6 +56,10 @@ public class DesktopTest {
             return;
         }
         Discovery.Server sv = found.get(0);
+        for (Discovery.Server s : found) {
+            if (s.ip.equals(target)) sv = s;   // si se dio una IP exacta, esa (no otra que contesto)
+        }
+        System.out.println("     servidor elegido: " + sv);
 
         System.out.println("3) Control");
         AsiCamLink link = new AsiCamLink(sv.ip);
@@ -174,9 +184,94 @@ public class DesktopTest {
                 }
             }
             check("ajustes originales restaurados", same, null);
+            if (moveMount) testMount(link);
             link.close();
         }
         end();
+    }
+
+    /** La cruz de la app: mover mientras se aprieta, parar al soltar, watchdog si se corta la red.
+     *  MUEVE LA MONTURA: solo con "montura" como segundo argumento (pensado para el simulador). */
+    static void testMount(AsiCamLink link) throws Exception {
+        System.out.println("6) Montura (cruz)");
+        // la busqueda tambien encuentra la Pi real: solo se mueve la montura del simulador
+        Map<String, Object> cam = MiniJson.getMap(link.info(), "camera");
+        String name = cam == null ? "" : MiniJson.getString(cam, "name", "");
+        boolean sim = name.startsWith("Simulador");
+        check("la montura de prueba es la del simulador", sim, sim ? name : name + " en " + link.host
+                + ": NO se mueve (la cruz se prueba solo contra asicam_server.py --simulate)");
+        if (!sim) return;
+        Mount m = new Mount(link);
+        Mount.State s0 = m.state();
+        check("la Raspberry tiene montura", s0 != null, s0 == null ? "" : String.format("giro %+.1f°, incl. %+.1f°",
+                s0.panDeg(), s0.tiltDeg()));
+        if (s0 == null) return;
+        m.line("X 1500");
+        m.line("Y 1500");
+        waitStill(m, 8000);
+        final List<Mount.State> states = Collections.synchronizedList(new ArrayList<Mount.State>());
+        Jogger j = new Jogger(m, 25.0, new Jogger.Listener() {
+            @Override
+            public void onMountState(Mount.State s, String error) {
+                if (s != null) states.add(s);
+            }
+        });
+        Mount.State a = m.state();
+        j.set(1, 0);                                   // borde derecho
+        Thread.sleep(1500);
+        Mount.State b = m.state();
+        check("derecha: el giro aumenta mientras se aprieta", b.panDeg() > a.panDeg() + 10 && b.moving,
+                String.format("%+.1f° -> %+.1f°", a.panDeg(), b.panDeg()));
+        j.set(0, 0);                                   // soltar
+        Thread.sleep(400);
+        Mount.State c = m.state();
+        Thread.sleep(500);
+        Mount.State d = m.state();
+        check("al soltar se para", !c.moving && c.x == d.x, String.format("%+.1f°", d.panDeg()));
+        j.set(0, 1);                                   // borde de arriba
+        Thread.sleep(1000);
+        Mount.State e = m.state();
+        check("arriba: la inclinacion aumenta", e.tiltDeg() > d.tiltDeg() + 8, String.format("%+.1f° -> %+.1f°",
+                d.tiltDeg(), e.tiltDeg()));
+        j.set(-1, -1);                                 // esquina de abajo a la izquierda: los dos ejes
+        Thread.sleep(800);
+        Mount.State f = m.state();
+        check("diagonal mueve los dos ejes", f.panDeg() < e.panDeg() - 5 && f.tiltDeg() < e.tiltDeg() - 5,
+                String.format("giro %+.1f° -> %+.1f°, incl. %+.1f° -> %+.1f°", e.panDeg(), f.panDeg(),
+                        e.tiltDeg(), f.tiltDeg()));
+        j.set(1, 0);
+        Thread.sleep(2500);                            // mas que el watchdog: los PING lo mantienen vivo
+        Mount.State g = m.state();
+        check("mantener apretado mas de 1 s sigue moviendo (PING)", g.moving, String.format("%+.1f°", g.panDeg()));
+        j.stopAll();
+        Thread.sleep(400);
+        check("STOP para todo", !m.state().moving, null);
+        int seen = states.size();
+        check("la posicion llega sola dos veces por segundo", seen >= 10, seen + " lecturas");
+        j.set(-1, 0);
+        Thread.sleep(500);
+        j.close();                                     // como salir de la app moviendo
+        Thread.sleep(300);
+        check("al cerrar la app moviendo, se para", !m.state().moving, null);
+        // watchdog: empieza a mover y deja de mandar (como si se cortara la WiFi)
+        m.prepare(25.0);
+        m.jog('X', 1);
+        Thread.sleep(1800);
+        check("sin señal del telefono, la Pi para sola (watchdog 1 s)", !m.state().moving, null);
+        m.line("X 1500");
+        m.line("Y 1500");
+        waitStill(m, 15000);
+        Mount.State z = m.state();
+        check("vuelve al centro", z.x == 1500 && z.y == 1500, null);
+    }
+
+    static void waitStill(Mount m, long ms) throws Exception {
+        long t0 = System.currentTimeMillis();
+        while (System.currentTimeMillis() - t0 < ms) {
+            m.line("PING");          // "status" no alimenta el watchdog: sin esto para a mitad de camino
+            if (!m.state().moving) return;
+            Thread.sleep(100);
+        }
     }
 
     static Frame lastFrame(List<Frame> frames) {

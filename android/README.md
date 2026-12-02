@@ -2,8 +2,9 @@
 
 App pequeña para **enfocar la cámara desde el teléfono**, junto a la montura: busca la
 Raspberry en la red, muestra la cámara en vivo y da un **índice de nitidez** para girar el anillo
-de enfoque hasta el máximo. Usa el mismo servidor de la Pi que el PC (`asicam`); en la Pi no
-cambia nada.
+de enfoque hasta el máximo. También **mueve la montura** con una cruz sobre la imagen, y con el
+teléfono girado muestra la imagen a pantalla completa. Usa el mismo servidor de la Pi que el PC
+(`asicam`); en la Pi no cambia nada.
 
 APK: `android/foco/build/UfomountFoco.apk` (también se copia a `dist/`). Android 8 o más nuevo.
 
@@ -35,6 +36,21 @@ python android/foco/build.py --install
 5. **Exposición** y **Ganancia**, con Auto. De noche hay que subirlas: con la imagen negra
    la nitidez no sirve.
 6. Dos dedos: zoom. Doble toque: acercar o volver a ajustar. **Cruz**: líneas centrales.
+7. **Mover la montura**: la cruz redonda de la esquina de la imagen. Mantener apretado un borde
+   mueve hacia ese lado (arriba / abajo = inclinación, izquierda / derecha = giro); las esquinas
+   mueven los dos ejes a la vez, y se puede deslizar el dedo para cambiar de dirección. Al
+   soltar, se para. Un toque en el centro cambia la velocidad: 2, 8 o 25 °/s (Fino, Normal,
+   Avión; se recuerda). Arriba de la imagen se ven el giro y la inclinación. Respeta los
+   límites del tilt de la Pi. La cruz se apaga si la Pi no tiene montura.
+8. **Pantalla completa**: girar el teléfono a horizontal deja solo la imagen y la cruz, sin
+   barras del sistema (deslizar desde el borde las muestra un momento). Al volver a vertical
+   aparecen los controles. Necesita la rotación automática del teléfono activada.
+
+La montura va por el canal de control de la cámara (5300), no por el puerto PTZ (5000): ese
+acepta un solo cliente y el PC perdería la montura. Mientras se aprieta la cruz la app manda
+una señal cada 300 ms; si se corta la WiFi, la Pi para la montura sola en 1 s (watchdog). Al
+salir de la app o pasar a segundo plano, también se para. La velocidad es una sola para todos:
+si el PC está conectado, su próximo cambio de velocidad vuelve a mandar la suya.
 
 Mientras la app está conectada, la cámara usa su modo (los ajustes son los mismos para todos
 los clientes, así que el PC también ve ese recorte). **Al salir o pasar a segundo plano, la
@@ -76,13 +92,23 @@ desinstalarla.
 
 ## Prueba
 
-El núcleo (`src/com/ufomount/foco/core`: búsqueda, protocolo, nitidez) no depende de
+El núcleo (`src/com/ufomount/foco/core`: búsqueda, protocolo, nitidez, montura) no depende de
 Android, así que se prueba en el PC contra la Pi real: busca, se conecta, pasa por los dos
 modos, cambia exposición y ganancia, comprueba el índice de nitidez y deja la cámara como
-estaba (18 pruebas). No mueve la montura.
+estaba (18 pruebas). Así no mueve la montura.
 
 ```bash
 python android/foco/build.py --test 192.168.201.0
+```
+
+La cruz se prueba contra el simulador (`--montura`, 30 pruebas): mover con cada borde y en
+diagonal, parar al soltar, seguir moviendo más de 1 s, STOP, parar al cerrar y el watchdog si
+se corta la red. **Mueve los servos**, así que solo corre si la cámara se llama "Simulador…":
+la búsqueda también encuentra la Pi real.
+
+```bash
+python asicam/pi/asicam_server.py --simulate --bind 127.0.0.1
+python android/foco/build.py --test 127.0.0.1 --montura
 ```
 
 ## Archivos
@@ -93,9 +119,11 @@ android/foco/
   build.py                 compilacion sin Gradle (y --test, --install)
   res/                     nombre e icono
   src/com/ufomount/foco/
-    MainActivity.java      pantalla
+    MainActivity.java      pantalla (y pantalla completa al girar)
     ZoomView.java          imagen con zoom
+    DpadView.java          cruz para mover la montura
     FocusBar.java          barra de nitidez
-    core/                  sin Android: MiniJson, Discovery, AsiCamLink, Frame, Focus
+    core/                  sin Android: MiniJson, Discovery, AsiCamLink, Frame, Focus,
+                           Mount (comandos de la montura), Jogger (mover mientras se aprieta)
   test/DesktopTest.java    prueba del nucleo en el PC
 ```

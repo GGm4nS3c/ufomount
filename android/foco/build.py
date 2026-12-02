@@ -5,6 +5,8 @@ Uso:
     python android/foco/build.py                      -> android/foco/build/UfomountFoco.apk
     python android/foco/build.py --test 192.168.201.0 -> ademas prueba el nucleo en el PC contra la Pi
     python android/foco/build.py --install            -> ademas la instala en el telefono por USB (adb)
+    python android/foco/build.py --test 127.0.0.1 --montura -> tambien prueba la cruz (MUEVE LOS SERVOS:
+                                                               usar con el simulador)
 
 Rutas: JAVA_HOME (por defecto C:\Android\jdk-17) y ANDROID_HOME (por defecto C:\Android\sdk),
 con platforms;android-35 y build-tools;35.0.0 instalados.
@@ -21,8 +23,8 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION_CODE = 1
-VERSION_NAME = "0.1.0"
+VERSION_CODE = 2
+VERSION_NAME = "0.2.0"
 MIN_SDK = 26
 TARGET_SDK = 35
 BUILD_TOOLS = "35.0.0"
@@ -39,6 +41,8 @@ def main():
     ap = argparse.ArgumentParser(description="Compila UFOMOUNT Foco")
     ap.add_argument("--test", nargs="?", const="", metavar="IP_O_RED",
                     help="compila y corre la prueba del nucleo en el PC (contra la Pi)")
+    ap.add_argument("--montura", action="store_true",
+                    help="con --test, prueba tambien la cruz de la montura (mueve los servos)")
     ap.add_argument("--install", action="store_true", help="instala la APK por USB con adb")
     a = ap.parse_args()
 
@@ -115,7 +119,10 @@ def main():
         core = glob.glob(os.path.join(HERE, "src", "com", "ufomount", "foco", "core", "*.java"))
         run([javac, "-encoding", "UTF-8", "-source", "8", "-target", "8", "-Xlint:-options", "-d", desk]
             + core + [os.path.join(HERE, "test", "DesktopTest.java")], env)
-        subprocess.run([java, "-cp", desk, "DesktopTest"] + ([a.test] if a.test else []), check=True, env=env)
+        args = [a.test] if a.test or a.montura else []
+        if a.montura:
+            args.append("montura")
+        subprocess.run([java, "-cp", desk, "DesktopTest"] + args, check=True, env=env)
 
     if a.install:
         if not os.path.exists(adb):
