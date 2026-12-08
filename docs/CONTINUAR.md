@@ -1,7 +1,7 @@
 # Continuar ufomount en otro equipo
 
 Punto de partida para usar o seguir desarrollando el proyecto sin contexto previo. Estado al
-**24 de noviembre de 2026**.
+**7 de diciembre de 2026** (programa del PC 0.4.0, app Android 0.2.0, beta 5).
 
 ## Qué es y dónde está cada parte
 
@@ -14,7 +14,7 @@ Todo está en la rama **`main`**:
 |---|---|
 | `app/` | Programa UFOMOUNT del PC: montura, cámara y conexión sin router |
 | `asicam/` | Servidor de la Raspberry (`pi/`), librería e interfaz de cámara del PC (`pc/`), pruebas |
-| `android/` | App Android UFOMOUNT Foco, para enfocar la cámara desde el teléfono |
+| `android/` | App Android UFOMOUNT Foco: enfocar la cámara y mover la montura desde el teléfono |
 | `firmware/`, `scripts/` | Arduino y su interfaz PTZ: **solo respaldo**, no se trabaja |
 | `docs/` | Esta guía, el esquema de la Raspberry e informes |
 
@@ -80,6 +80,21 @@ dist/Ufomount.exe --selftest --host 127.0.0.1
 Sin `--simulate` y con la IP de la Pi, `--selftest` **mueve los servos**.
 
 La app Android necesita además el JDK 17 y el SDK de Android: ver [android/README.md](../android/README.md).
+Su prueba del núcleo, con la cruz de la montura, va contra el simulador (30 pruebas):
+
+```bash
+python android/foco/build.py --test 127.0.0.1 --montura
+```
+
+### Pruebas que mueven la montura: solo con el simulador
+
+La búsqueda (UDP) encuentra también la Pi real si está en la red, y puede contestar primero. El
+1 de diciembre una prueba eligió así la Pi real y movió la montura sin querer. Por eso:
+
+- dar siempre la IP exacta del simulador (`127.0.0.1`), no una red;
+- la prueba de la cruz de la app solo mueve servos si la cámara se llama "Simulador…";
+- `status` no alimenta el watchdog de la montura (1 s): para esperar un movimiento largo por el
+  canal de control hay que mandar `PING` (comando `ptz`).
 
 ### Lo que no está en el repo
 
@@ -115,8 +130,12 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
 |---|---|
 | Servidor de la Pi: cámara, servos, servicio | Probado con la montura real |
 | Programa UFOMOUNT, tres modos y Buscar en otras redes | Probado con la montura real y con el simulador |
-| App Android | Probada por WiFi en un teléfono real (14 fps completa, 37 fps enfoque) |
-| **Conexión directa sin router (v0.2.1)** | Solo con clientes DHCP falsos. **Falta la montura real** |
+| Pantalla completa con panel chico, íconos y zoom del centro (0.3.0 y 0.4.0) | Solo con el simulador (autotest 33/33). **Falta la cámara real** |
+| App Android: enfoque (0.1.0) | Probada por WiFi en un teléfono real (14 fps completa, 37 fps enfoque) |
+| **App Android: cruz de la montura y pantalla completa al girar (0.2.0)** | Núcleo 30/30 con el simulador. **Falta probarla en un teléfono** |
+| **Conexión directa sin router (sin cambios desde 0.2.1)** | Solo con clientes DHCP falsos. **Falta la montura real** |
+| Mando de Switch | Probado con la montura (Arduino) |
+| Mando de PS4 | Se detecta sin drivers; el que se probó manda lecturas falsas (ver abajo) |
 
 ### Conexión directa: dónde quedó
 
@@ -126,18 +145,47 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
   permisos de administrador) y muestra qué programa tiene el puerto. **No se ha probado**: ni la
   segunda vía, ni el cambio de IP con `netsh`, ni el permiso de Windows con la montura.
 - Si falla, el texto del recuadro de la ventana dice en qué paso. Código: `app/direct_link.py`.
+- El notebook no da corriente por el cable de red: la montura (PoE de 24 V) necesita el inyector
+  en el medio, **notebook → LAN del inyector → PoE del inyector → montura**. Con el inyector pasivo
+  de 2 pares la red queda en 100 Mbps (unos 5 fps a 1080p completo).
+- Por ese cable el teléfono no llega a la montura (el teléfono está en el WiFi).
+
+### La cruz de la app Android
+
+- Va por el canal de control de la cámara (5300, comando `ptz`), no por el 5000: el 5000 acepta un
+  solo cliente y el PC perdería la montura.
+- Mientras se aprieta manda `PING` cada 300 ms y fija `WDT 1000`: si se corta la WiFi, la Pi para
+  sola en 1 s. Código: `android/foco/src/com/ufomount/foco/core/Mount.java` y `Jogger.java`.
+- La velocidad (`RATEX`/`RATEY`) es una sola en la Pi: al mover desde el teléfono, el PC queda con
+  esa velocidad hasta que cambie la suya.
+
+### Mando de PS4
+
+- No necesita driver: Windows lo reconoce y el programa lo lee directo (SDL, dentro del `.exe`).
+  Por Bluetooth tiene que estar **conectado** (luz fija), no solo emparejado. No usar DS4Windows ni
+  Steam Input: crean un segundo mando virtual.
+- El DualShock 4 probado (modelo 05C4) se conectó, pero manda las cuatro palancas entre −0,4 y
+  −0,6 y L2/R2 medio apretados sin tocarlo, igual por SDL que por la lectura directa de Windows,
+  y también cargando: es el mando. **Con un mando así el programa movería la montura solo**: no
+  abrirlo con la montura conectada y ese mando encendido (o desmarcar *Usar mando*).
+- Para revisar un mando sin mover nada: un script con `pygame._sdl2.controller` que imprima los
+  ejes; en reposo tienen que dar 0,00.
 
 ## Pendientes
 
 1. Probar la conexión directa con la montura.
-2. Enfocar una escena con luz con la app Android, y buscar desde el teléfono con la Pi en otra red.
-3. Fase 4: con el SDK 1.39 las exposiciones de **110 ms o más no entregan cuadros** (con el 1.26
+2. Probar la app Android 0.2.0 en el teléfono: la cruz con la montura real y la pantalla completa
+   al girar. Enfocar una escena con luz, y buscar desde el teléfono con la Pi en otra red.
+3. Probar con la cámara real el panel de pantalla completa y el zoom del centro.
+4. Idea: que el programa ignore un mando cuyas palancas no estén al centro al conectarlo (por
+   mandos como el de PS4 de arriba). `scripts/ptz_gui.py` no se modifica: iría en `app/`.
+5. Fase 4: con el SDK 1.39 las exposiciones de **110 ms o más no entregan cuadros** (con el 1.26
    sí); falta además una prueba larga de estabilidad.
-4. La Pi puede contestar la búsqueda UDP desde su otra IP y el firewall de Windows descarta esa
+6. La Pi puede contestar la búsqueda UDP desde su otra IP y el firewall de Windows descarta esa
    respuesta; por eso la conexión automática prueba TCP 5300. Falta que conteste desde la misma IP.
-5. Enfoque motorizado (idea): 28BYJ-48 con ULN2003 y correa GT2. Falta saber qué lente es y cuánto
+7. Enfoque motorizado (idea): 28BYJ-48 con ULN2003 y correa GT2. Falta saber qué lente es y cuánto
    gira el anillo. Los dos canales de PWM por hardware ya están ocupados.
-6. Más adelante: mapas y calibración al norte en el modo Montura.
+8. Más adelante: mapas y calibración al norte en el modo Montura.
 
 ## Si la montura anda pero la cámara no conecta
 
@@ -173,6 +221,7 @@ ssh astroberry@astroberry.local "vcgencmd get_throttled; cat /sys/class/net/eth0
 ## Acuerdos de trabajo
 
 - Se trabaja por fases y cada una se aprueba antes de empezar; no se sube nada a GitHub sin permiso.
+- No mover los servos reales sin permiso: las pruebas que mueven van contra el simulador.
 - Todo se trabaja en `main`.
 - El Arduino solo se conserva. En `app/` no se agregan puertos COM ni opciones de Arduino.
 - `app/` reutiliza `scripts/ptz_gui.py` y `asicam/pc/asicam_gui.py` **sin modificarlos**.

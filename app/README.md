@@ -32,6 +32,10 @@ solo), usar **Conexión directa (sin router)** en el menú, o **Sin router…** 
    en 45 s no aparece, desconectar y conectar el cable de la montura.
 4. **Detener**, o cerrar UFOMOUNT, deja el puerto como estaba. Cerrar solo la ventana no detiene.
 
+La montura se alimenta por el mismo cable (PoE de 24 V) y el PC no da corriente por la red: el
+inyector PoE va en el medio, **PC → LAN del inyector → PoE del inyector → montura**. Con el
+inyector pasivo de 2 pares la red queda en 100 Mbps (unos 5 fps a 1080p completo).
+
 Solo le entrega IP a la montura (por el fabricante de su MAC: Raspberry Pi o la shield del
 Arduino). No arranca si el puerto ya recibe IP de un router, tiene puerta de enlace o contesta
 otro servidor DHCP: en ese caso se usa **Buscar**. Por ese cable no hay internet. En la Raspberry
