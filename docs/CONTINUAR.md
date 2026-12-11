@@ -1,7 +1,8 @@
 # Continuar ufomount en otro equipo
 
 Punto de partida para usar o seguir desarrollando el proyecto sin contexto previo. Estado al
-**7 de diciembre de 2026** (programa del PC 0.4.0, app Android 0.2.0, beta 5).
+**11 de diciembre de 2026** (programa del PC 0.5.0, servidor PTZ de la Pi v5.1, app Android
+0.2.0, beta 5).
 
 ## Qué es y dónde está cada parte
 
@@ -117,6 +118,11 @@ La búsqueda (UDP) encuentra también la Pi real si está en la red, y puede con
 - Puede responder en **dos IP** con la misma MAC: tiene dos clientes DHCP (dhcpcd y NetworkManager).
 - El hotspot WiFi de Astroberry reparte sus propias IP (10.42.0.x); no afecta a la red por cable.
 - Mientras se transmite, PHD2 e INDI no pueden abrir la cámara.
+- **Eje Y sostenido y aparcado (v5.1)**: la cámara (~0,5 kg, centro ~15 cm sobre el eje) se cae
+  hacia el cielo si Y se suelta arriba de 0°. Desde v5.1 Y no se suelta solo (X sí), y *Aparcar*
+  la deja en +90° apoyada en unas gomas sobre la PTZ con los servos sueltos: así se apaga y se
+  transporta. A mano el tilt va de −60° a +75°, para no tocar las gomas. Lo recuerda en
+  `~/.config/asicam/ptz-state.json`. Detalles en [asicam/README.md](../asicam/README.md).
 
 Después de cambiar `asicam/pi`, copiarlo a la Pi y reiniciar el servicio:
 
@@ -132,7 +138,8 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
 
 | Parte | Estado |
 |---|---|
-| Servidor de la Pi: cámara, servos, servicio | Probado con la montura real |
+| Servidor de la Pi: cámara, servos, servicio (hasta v5.0) | Probado con la montura real |
+| **Y sostenido, Aparcar / Encender (servidor v5.1, programa 0.5.0)** | Instalado en la Pi y probado con la montura el 11 de diciembre (respaldo `ptz.py.v50` y `asicam_server.py.v50`). Con el simulador: protocolo 56/56, autotest 39/39 |
 | Programa UFOMOUNT, tres modos y Buscar en otras redes | Probado con la montura real y con el simulador |
 | Pantalla completa con panel chico, íconos y zoom del centro (0.3.0 y 0.4.0) | Solo con el simulador (autotest 33/33). **Falta la cámara real** |
 | App Android: enfoque (0.1.0) | Probada por WiFi en un teléfono real (14 fps completa, 37 fps enfoque) |
@@ -177,19 +184,23 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
 
 ## Pendientes
 
-1. Probar la conexión directa con la montura.
-2. Probar la app Android 0.2.0 en el teléfono: la cruz con la montura real y la pantalla completa
+1. Medir con el vatímetro cuánto gasta el equipo con Y sosteniendo quieto (antes: 5,6 W con los
+   servos sueltos). Al reiniciar el servicio de la Pi los servos se sueltan: hacerlo aparcada.
+2. App Android: falta el botón Aparcar / Encender. Hoy, si está aparcada, la cruz la saca del
+   aparcado al moverla (sin salto: la Pi sabe que está en +90°).
+3. Probar la conexión directa con la montura.
+4. Probar la app Android 0.2.0 en el teléfono: la cruz con la montura real y la pantalla completa
    al girar. Enfocar una escena con luz, y buscar desde el teléfono con la Pi en otra red.
-3. Probar con la cámara real el panel de pantalla completa y el zoom del centro.
-4. Idea: que el programa ignore un mando cuyas palancas no estén al centro al conectarlo (por
+5. Probar con la cámara real el panel de pantalla completa y el zoom del centro.
+6. Idea: que el programa ignore un mando cuyas palancas no estén al centro al conectarlo (por
    mandos como el de PS4 de arriba). `scripts/ptz_gui.py` no se modifica: iría en `app/`.
-5. Fase 4: con el SDK 1.39 las exposiciones de **110 ms o más no entregan cuadros** (con el 1.26
+7. Fase 4: con el SDK 1.39 las exposiciones de **110 ms o más no entregan cuadros** (con el 1.26
    sí); falta además una prueba larga de estabilidad.
-6. La Pi puede contestar la búsqueda UDP desde su otra IP y el firewall de Windows descarta esa
+8. La Pi puede contestar la búsqueda UDP desde su otra IP y el firewall de Windows descarta esa
    respuesta; por eso la conexión automática prueba TCP 5300. Falta que conteste desde la misma IP.
-7. Enfoque motorizado (idea): 28BYJ-48 con ULN2003 y correa GT2. Falta saber qué lente es y cuánto
+9. Enfoque motorizado (idea): 28BYJ-48 con ULN2003 y correa GT2. Falta saber qué lente es y cuánto
    gira el anillo. Los dos canales de PWM por hardware ya están ocupados.
-8. Más adelante: mapas y calibración al norte en el modo Montura.
+10. Más adelante: mapas y calibración al norte en el modo Montura.
 
 ## Si la montura anda pero la cámara no conecta
 

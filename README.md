@@ -6,7 +6,7 @@ mueve los servos y transmite una cámara ZWO ASI220MM Mini al PC por la red.
 | Para | Ver |
 |---|---|
 | Empezar o seguir en otro equipo: carpetas, estado y pendientes | [docs/CONTINUAR.md](docs/CONTINUAR.md) |
-| Programa UFOMOUNT (montura y cámara, conexión sin router) | [app/README.md](app/README.md) |
+| Programa UFOMOUNT (montura y cámara, aparcar, conexión sin router) | [app/README.md](app/README.md) |
 | Raspberry: servidor, cableado, servicio y protocolo | [asicam/README.md](asicam/README.md) |
 | App Android: enfocar la cámara y mover la montura | [android/README.md](android/README.md) |
 | Descargar los ejecutables | [Releases](https://github.com/GGm4nS3c/ufomount/releases) |

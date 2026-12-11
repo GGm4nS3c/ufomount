@@ -170,10 +170,45 @@ funcionando. Opciones: `--ptz off` lo desactiva, `--ptz on` hace que un fallo de
 servidor, `--ptz-port` cambia el puerto (5000), `--ptz-simulate` usa servos simulados con la
 cámara real. Al cerrar el servidor, los servos quedan sueltos.
 
-Diferencias con el Arduino: no hay canal USB (solo red), la Pi tarda unos 30 s en arrancar, y
-la búsqueda contesta `UFOMOUNT PTZ v5.0 ... raspberry`. El resto (comandos, respuestas,
-movimiento suave, límites, auto-detach, watchdog, una conexión a la vez) es igual. Ver el
-protocolo en `asicam/pi/ptz.py`.
+Diferencias con el Arduino: no hay canal USB (solo red), la Pi tarda unos 30 s en arrancar, la
+búsqueda contesta `UFOMOUNT PTZ v5.1 ... raspberry`, **el eje Y no se suelta solo** y se puede
+**aparcar** (abajo). El resto (comandos, respuestas, movimiento suave, límites, auto-detach de X,
+watchdog, una conexión a la vez) es igual. Ver el protocolo en `asicam/pi/ptz.py`.
+
+### Eje Y sostenido y aparcado
+
+La cámara pesa unos 0,5 kg con el centro a unos 15 cm sobre el eje de inclinación: en 0° queda
+en equilibrio, pero suelta y más arriba se cae hacia el cielo, y al volver a moverla el servo la
+devolvía de golpe a donde estaba. Por eso:
+
+- **Y se sostiene siempre** (`HOLDY 1`, por defecto): el auto-detach por inactividad solo suelta
+  X, que no carga peso. Sostener cuesta poco: con el vatímetro en el enchufe, todo el equipo
+  marca 5,6 W en reposo con los servos sueltos y unos 7,5 W moviendo Y (8,5 W de pico);
+  sosteniendo quieto debería quedar en 1–2 W extra. `HOLDY 0` vuelve al comportamiento antiguo.
+- **`PARK`** (botón *Aparcar* del programa): X al centro, luego Y a +90° (2500 µs, mirando al
+  cielo) a 15 °/s, espera 0,6 s y suelta los dos servos: la cámara queda apoyada sobre la PTZ y
+  la montura se puede apagar. Lo hace la Pi sola: sigue aunque el programa se cierre o se corte
+  la red (el watchdog no lo para); `STOP` lo cancela. Va a +90° aunque los límites del tilt
+  sean menores.
+- **`UNPARK`** (botón *Encender*): acopla los servos en la posición de aparcado (sin salto) y
+  lleva Y a 0° (horizonte) y X al centro, a 15 °/s.
+- El aparcado se guarda en `ptz-state.json`, junto al archivo de ajustes
+  (`~/.config/asicam/`): si la Pi se apaga aparcada, al arrancar sabe que está en +90° y
+  *Encender* baja la cámara suave. **Apagar siempre aparcada**: si se corta la energía con la
+  cámara arriba de 0°, se cae y al arrancar la Pi la cree en el centro (el servo no avisa su
+  posición), así que el primer movimiento da un salto.
+- STATUS suma al final ` holdX=0 holdY=1 park=no|aparcando|aparcada|encendiendo` (la GUI PTZ
+  lee solo el comienzo) y el estado JSON trae `park` y `hold` por eje. Avisos: `PARKED X=.. Y=..`
+  y `UNPARKED X=.. Y=..`. Un movimiento a mano (`X`, `Y`, `ATTACH`) sale del aparcado.
+- **Apoyo con gomas** (montado el 11 de diciembre de 2026): +90° es el tope del servo, y sin
+  apoyo la cámara caía 1–2° más al soltarse; al encender, el servo la levantaba de golpe (un
+  tirón). Con gomas en el punto donde la cámara toca la PTZ queda apoyada justo en +90°: no cae
+  al soltarse y enciende sin tirón. Por eso el límite del tilt para moverla a mano es
+  **−60° a +75°** (se guarda en el PC, `~/.ufomount_ptz.json`, y se manda al conectar): así no
+  toca las gomas; solo el aparcado llega a +90°.
+- Si cambia el apoyo y la cámara toca antes de los 90°, bajar `PARK_Y_US` en `ptz.py` al ángulo
+  donde se apoya (11,1 µs por grado), para que el servo no empuje contra el tope. Si toca
+  después, la cámara cae al soltarse y vuelve el tirón al encender.
 
 ## Interfaz (UFOMOUNT CAM)
 
@@ -311,14 +346,16 @@ lo básico; `--stress` además fuerza pérdidas de cuadros para probar la recupe
 automática. `test_client.py` acepta `--restart-cmd "programa args"` para probar la reconexión
 contra la Pi. Todas las pruebas dejan los ajustes del servidor como estaban.
 
-Control PTZ (45 pruebas: búsqueda, validación igual al firmware, movimiento suave, límites,
-STOP, watchdog, auto-detach, reemplazo de conexión, canal JSON):
+Control PTZ (56 pruebas: búsqueda, validación igual al firmware, movimiento suave, límites,
+STOP, watchdog, auto-detach de X con Y sostenido, reemplazo de conexión, canal JSON, aparcar
+y encender):
 
 ```bash
 python asicam/tools/check_ptz.py --simulate
 ```
 
-Contra la Pi **mueve los servos** (poco y despacio alrededor del centro) y los deja sueltos:
+Contra la Pi **mueve los servos** (poco y despacio alrededor del centro, y aparca: Y sube a
++90° y vuelve) y deja X suelto e Y sostenido en el centro:
 
 ```bash
 python asicam/tools/check_ptz.py 192.168.200.159

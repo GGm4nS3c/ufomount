@@ -6,13 +6,24 @@ mismo protocolo de lineas, asi scripts/ptz_gui.py lo maneja sin cambios:
 
     5000/TCP  comandos de texto terminados en \\n (una conexion a la vez;
               una nueva reemplaza a la anterior)
-    5000/UDP  busqueda: a "UFOMOUNT?" contesta "UFOMOUNT PTZ v5.0 ip=<ip>:5000 ..."
+    5000/UDP  busqueda: a "UFOMOUNT?" contesta "UFOMOUNT PTZ v5.1 ip=<ip>:5000 ..."
 
 Comandos (mayus/minus indistinto), iguales que en el firmware:
     PING -> PONG PTZ        X <us> / Y <us>       SX / SY / STOP
     ATTACH / DETACH (y ATTACHX, ATTACHY, DETACHX, DETACHY)
     LIMX <min> <max> / LIMY <min> <max>          RATE / RATEX / RATEY <us_s>
     IDLE <ms>   WDT <ms>   STATUS   NET
+y propios de la Raspberry:
+    PARK        aparcar: X al centro, luego Y a +90 (cielo), y soltar ambos;
+                la camara queda apoyada sobre la PTZ (apagado correcto)
+    UNPARK      encender: acoplar y llevar Y a 0 (horizonte), X al centro
+    HOLDX / HOLDY <0|1>   1 = el eje no se suelta solo por inactividad
+
+El eje Y se sostiene siempre (HOLDY 1): la camara pesa ~0,5 kg con el centro
+~15 cm sobre el eje y suelta se cae hacia el cielo. Solo se suelta al aparcar,
+con DETACH/DETACHY explicito o al cerrar el servidor. El estado aparcado se
+guarda en disco: al reiniciar la Pi, la posicion conocida es la de aparcado
+y Encender no da un salto.
 
 Los pulsos los genera el PWM por hardware de la Pi, no Linux: no tiemblan
 aunque la CPU este ocupada con la camara. Canal 0 = GPIO18 (pin 12) = X,
@@ -28,6 +39,7 @@ Compatible con Python 3.7.
 """
 
 import argparse
+import json
 import logging
 import os
 import re
@@ -36,7 +48,7 @@ import socket
 import threading
 import time
 
-VERSION = "v5.0"
+VERSION = "v5.1"
 TCP_PORT = 5000
 DISCOVERY_PORT = 5000
 DISCOVERY_MSG = b"UFOMOUNT?"
@@ -52,6 +64,15 @@ DEFAULT_LIM_X = (500, 2500)
 DEFAULT_LIM_Y = (944, 1833)       # tilt -50 (suelo) a +30 (cielo): mas alla topa
 DEFAULT_RATE = 500                # us/s
 DEFAULT_IDLE_MS = 3000            # auto-detach tras inactividad (0 = nunca)
+DEFAULT_HOLD = {"X": False, "Y": True}   # Y sostiene la camara: no se suelta solo
+X_US_PER_DEG = 2000.0 / 270       # servo de 270 grados
+Y_US_PER_DEG = 2000.0 / 180       # servo de 180 grados
+PARK_X_US = CENTER_US             # aparcado: X al centro...
+PARK_Y_US = 2500                  # ...e Y a +90 (cielo): la camara se apoya en la PTZ
+PARK_RATE_DEG_S = 15.0            # velocidad fija de aparcar y encender
+PARK_RATE = {"X": int(PARK_RATE_DEG_S * X_US_PER_DEG), "Y": int(PARK_RATE_DEG_S * Y_US_PER_DEG)}
+PARK_SETTLE_MS = 600              # quieto en +90 antes de soltar
+PARK_NO, PARKING, PARKED, UNPARKING = "no", "aparcando", "aparcada", "encendiendo"
 TICK_S = 0.020                    # el firmware mueve cada 20 ms
 MAX_TICK_MS = 60.0                # si un tick se atrasa no se "recupera" de golpe
 ATTACH_STAGGER_S = 0.3            # escalona el pico de energizado entre servos
@@ -155,6 +176,7 @@ class Axis:
         self.acc = 0.0            # resto fraccional en mili-us
         self.att = False
         self.last_act = 0.0
+        self.hold = False         # True: el auto-detach no lo suelta
 
 
 class Ptz:
@@ -162,12 +184,15 @@ class Ptz:
 
     `src` identifica el canal de cada comando (una conexion TCP, el canal
     JSON...): el watchdog vigila al canal que ordeno el ultimo movimiento.
+    `state_path`: archivo donde se recuerda el aparcado (None = no guardar).
     """
 
-    def __init__(self, out_x, out_y, clock=time.monotonic):
+    def __init__(self, out_x, out_y, clock=time.monotonic, state_path=None):
         self.lock = threading.RLock()
         self.out = {"X": out_x, "Y": out_y}
         self.ax = {"X": Axis(DEFAULT_LIM_X), "Y": Axis(DEFAULT_LIM_Y)}
+        for name, a in self.ax.items():
+            a.hold = DEFAULT_HOLD[name]
         self.idle_ms = DEFAULT_IDLE_MS
         self.wdt_ms = 0
         self.last_cmd = {}
@@ -175,9 +200,96 @@ class Ptz:
         self.clock = clock
         self.net_status = None    # funcion(src) -> linea NET; la pone el servicio
         self._last_tick = None
+        self.park = PARK_NO
+        self._park_y_sent = False  # aparcando: Y ya va hacia +90 (X llego al centro)
+        self._park_t = None        # aparcando: desde cuando esta quieto en +90
+        self.state_path = state_path
+        self._load_state()
 
     def _now(self):
         return self.clock() * 1000.0
+
+    # ------------------------------------------------------------ aparcado
+    def _load_state(self):
+        """Si se apago aparcada, la posicion conocida es la de aparcado (sin salto al encender)."""
+        if not self.state_path:
+            return
+        try:
+            with open(self.state_path) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(st, dict) or st.get("park") != PARKED:
+            return
+        for name in ("X", "Y"):
+            v = st.get(name)
+            if isinstance(v, int) and HARD_MIN_US <= v <= HARD_MAX_US:
+                self.ax[name].cur = self.ax[name].tgt = v
+        self.park = PARKED
+        log.info("arranca aparcada: X=%d Y=%d", self.ax["X"].cur, self.ax["Y"].cur)
+
+    def _save_state(self):
+        if not self.state_path:
+            return
+        st = {"park": self.park, "X": self.ax["X"].cur, "Y": self.ax["Y"].cur}
+        tmp = self.state_path + ".tmp"
+        try:
+            d = os.path.dirname(self.state_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            with open(tmp, "w") as f:
+                json.dump(st, f)
+            os.replace(tmp, self.state_path)
+        except OSError as e:
+            log.warning("no pude guardar el estado del aparcado: %s", e)
+
+    def _set_park(self, state):
+        was = self.park
+        self.park = state
+        self._park_y_sent = False
+        self._park_t = None
+        if PARKED in (was, state) and was != state:
+            self._save_state()
+
+    def _user_moves(self):
+        """Un comando de movimiento del usuario manda sobre el aparcado."""
+        if self.park != PARK_NO:
+            self._set_park(PARK_NO)
+
+    def _start_park(self):
+        x = self.ax["X"]
+        x.tgt = PARK_X_US
+        x.last_act = self._now()
+        self._set_park(PARKING)
+
+    def _start_unpark(self):
+        for name in ("X", "Y"):
+            a = self.ax[name]
+            a.tgt = constrain(CENTER_US, a.lo, a.hi)
+            a.last_act = self._now()
+        self._set_park(UNPARKING)
+
+    def _park_step(self, now, notes):
+        """Avanza aparcar/encender (lo llama tick con el lock tomado)."""
+        x, y = self.ax["X"], self.ax["Y"]
+        if self.park == PARKING:
+            if not self._park_y_sent:
+                if x.cur == x.tgt:
+                    y.tgt = PARK_Y_US            # fuera de LIMY a proposito: es el apoyo
+                    y.last_act = now
+                    self._park_y_sent = True
+            elif y.cur == y.tgt:
+                if self._park_t is None:
+                    self._park_t = now
+                elif now - self._park_t >= PARK_SETTLE_MS:
+                    self._detach("X")
+                    self._detach("Y")
+                    self._set_park(PARKED)
+                    notes.append("PARKED X=%d Y=%d" % (x.cur, y.cur))
+        elif self.park == UNPARKING:
+            if x.cur == x.tgt and y.cur == y.tgt:
+                self._set_park(PARK_NO)
+                notes.append("UNPARKED X=%d Y=%d" % (x.cur, y.cur))
 
     # acoplar en la posicion actual estimada: sin salto al energizar
     def _attach(self, name):
@@ -206,31 +318,59 @@ class Ptz:
             self.last_cmd[src] = self._now()
 
     def status_line(self):
+        # lo nuevo va al final: la GUI y las pruebas leen el comienzo con la misma expresion
         x, y = self.ax["X"], self.ax["Y"]
         return ("attX=%d attY=%d X=%d/%d [%d-%d] Y=%d/%d [%d-%d] rateX=%d rateY=%d idle=%d"
+                " holdX=%d holdY=%d park=%s"
                 % (x.att, y.att, x.cur, x.tgt, x.lo, x.hi, y.cur, y.tgt, y.lo, y.hi,
-                   x.rate, y.rate, self.idle_ms))
+                   x.rate, y.rate, self.idle_ms, x.hold, y.hold, self.park))
 
     def state(self):
         """Estado como diccionario (para el canal JSON de asicam)."""
         with self.lock:
-            d = {"idle_ms": self.idle_ms, "wdt_ms": self.wdt_ms, "moving": self.is_moving()}
+            d = {"idle_ms": self.idle_ms, "wdt_ms": self.wdt_ms, "moving": self.is_moving(),
+                 "park": self.park}
             for name, a in self.ax.items():
                 d[name] = {"attached": a.att, "cur": a.cur, "tgt": a.tgt, "min": a.lo,
-                           "max": a.hi, "rate": a.rate}
+                           "max": a.hi, "rate": a.rate, "hold": a.hold}
             return d
+
+    def _attach_both(self):
+        """Acopla los ejes sueltos, escalonados (fuera del lock durante la pausa: el tick
+        sigue moviendo/vigilando)."""
+        with self.lock:
+            need = [n for n in ("X", "Y") if not self.ax[n].att]
+        for i, name in enumerate(need):
+            if i:
+                time.sleep(ATTACH_STAGGER_S)
+            with self.lock:
+                if not self.ax[name].att:
+                    self._attach(name)
 
     def handle(self, line, src):
         """Ejecuta una linea de comando; devuelve la lista de lineas de respuesta."""
         cmd = line.upper()
         if cmd == "ATTACH":
-            # fuera del lock durante la pausa: el tick sigue moviendo/vigilando
             with self.lock:
+                self._user_moves()
                 self._attach("X")
             time.sleep(ATTACH_STAGGER_S)
             with self.lock:
                 self._attach("Y")
             return ["OK ATTACH X+Y"]
+        if cmd == "PARK":
+            with self.lock:
+                if self.park == PARKED:
+                    return ["OK PARK ya aparcada"]
+            self._attach_both()
+            with self.lock:
+                self._start_park()
+            return ["OK PARK"]
+        if cmd == "UNPARK":
+            self._attach_both()
+            with self.lock:
+                self._start_unpark()
+            return ["OK UNPARK"]
         with self.lock:
             return self._handle(cmd, src)
 
@@ -244,6 +384,7 @@ class Ptz:
             v = parse_u16(cmd[2:])
             if v is None or not HARD_MIN_US <= v <= HARD_MAX_US:
                 return ["ERR %s: valor invalido (500-2500)" % name]
+            self._user_moves()
             if not a.att:
                 self._attach(name)
             a.tgt = constrain(v, a.lo, a.hi)
@@ -253,18 +394,32 @@ class Ptz:
         if cmd in ("SX", "SY"):
             a = self.ax[cmd[1]]
             a.tgt = a.cur
+            if self.park in (PARKING, UNPARKING):
+                self._set_park(PARK_NO)      # parar cancela aparcar/encender
             return ["OK %s @%d" % (cmd, a.cur)]
         if cmd == "STOP":
             self._stop_all()
+            if self.park in (PARKING, UNPARKING):
+                self._set_park(PARK_NO)
             return ["OK STOP @%d,%d" % (self.ax["X"].cur, self.ax["Y"].cur)]
         if cmd in ("ATTACHX", "ATTACHY"):
+            self._user_moves()
             self._attach(cmd[-1])
             return ["OK " + cmd]
-        if cmd == "DETACH":
-            self._detach("X")
-            self._detach("Y")
-            return ["OK DETACH X+Y"]
-        if cmd in ("DETACHX", "DETACHY"):
+        if cmd[:6] in ("HOLDX ", "HOLDY "):
+            v = parse_u16(cmd[6:])
+            if v not in (0, 1):
+                return ["ERR %s: 0 o 1" % cmd[:5]]
+            self.ax[cmd[4]].hold = bool(v)
+            self.ax[cmd[4]].last_act = now
+            return ["OK %s %d" % (cmd[:5], v)]
+        if cmd in ("DETACH", "DETACHX", "DETACHY"):
+            if self.park in (PARKING, UNPARKING):
+                self._set_park(PARK_NO)
+            if cmd == "DETACH":
+                self._detach("X")
+                self._detach("Y")
+                return ["OK DETACH X+Y"]
             self._detach(cmd[-1])
             return ["OK " + cmd]
         if cmd[:5] in ("LIMX ", "LIMY "):
@@ -273,7 +428,8 @@ class Ptz:
                 return ["ERR uso: LIMX <min> <max> dentro de 500-2500"]
             a = self.ax[cmd[3]]
             a.lo, a.hi = p
-            a.tgt = constrain(a.tgt, a.lo, a.hi)
+            if self.park == PARK_NO:     # aparcar/aparcada: +90 queda fuera de LIMY a proposito
+                a.tgt = constrain(a.tgt, a.lo, a.hi)
             return ["OK LIM %d %d" % p]
         for prefix, names in (("RATEX ", "X"), ("RATEY ", "Y"), ("RATE ", "XY")):
             if cmd.startswith(prefix):
@@ -308,9 +464,10 @@ class Ptz:
             now = self._now()
             dt = 0.0 if self._last_tick is None else min(now - self._last_tick, MAX_TICK_MS)
             self._last_tick = now
+            auto = self.park in (PARKING, UNPARKING)   # aparcar/encender: el servidor manda
             for name, a in self.ax.items():
                 if a.att and a.cur != a.tgt:
-                    a.acc += a.rate * dt           # mili-us
+                    a.acc += (PARK_RATE[name] if auto else a.rate) * dt   # mili-us
                     step = int(a.acc // 1000)
                     if step:
                         a.acc -= step * 1000
@@ -323,14 +480,19 @@ class Ptz:
                 else:
                     a.acc = 0.0
             # watchdog de enlace: movimiento en curso y su canal callado -> parar
-            if (self.wdt_ms > 0 and self.is_moving()
+            # (aparcar/encender no: lo hace el servidor solo, aunque el cliente se vaya)
+            if (self.wdt_ms > 0 and not auto and self.is_moving()
                     and now - self.last_cmd.get(self.move_src, 0.0) >= self.wdt_ms):
                 self._stop_all()
                 notes.append("WATCHDOG STOP")
-            # auto-detach por inactividad: silencio y cero zumbido en reposo
+            if auto:
+                self._park_step(now, notes)
+            # auto-detach por inactividad: silencio y cero zumbido en reposo, salvo los ejes
+            # que sostienen peso (Y)
             if self.idle_ms > 0:
                 for name, a in self.ax.items():
-                    if a.att and a.cur == a.tgt and now - a.last_act >= self.idle_ms:
+                    if (a.att and not a.hold and a.cur == a.tgt
+                            and now - a.last_act >= self.idle_ms):
                         self._detach(name)
                         notes.append("AUTO DETACH" + name)
         return notes
@@ -339,6 +501,8 @@ class Ptz:
         """Se cayo el canal `src`: si era el que movia la montura, se detiene."""
         with self.lock:
             self.last_cmd.pop(src, None)
+            if self.park in (PARKING, UNPARKING):
+                return False             # aparcar/encender sigue aunque se vaya el cliente
             if self.is_moving() and self.move_src == src:
                 self._stop_all()
                 log.info("cliente caido con movimiento -> STOP")
@@ -593,10 +757,14 @@ class PtzService:
                 pass
 
 
-def make_ptz(simulate=False, chip=PWM_CHIP):
+DEFAULT_STATE_PATH = os.path.expanduser("~/.config/asicam/ptz-state.json")
+
+
+def make_ptz(simulate=False, chip=PWM_CHIP, state_path=DEFAULT_STATE_PATH):
+    """Simulado: sin archivo de estado (cada prueba parte del centro, sin aparcar)."""
     if simulate:
         return Ptz(FakePwm("X"), FakePwm("Y"))
-    return Ptz(SysfsPwm(chip, CHANNEL_X), SysfsPwm(chip, CHANNEL_Y))
+    return Ptz(SysfsPwm(chip, CHANNEL_X), SysfsPwm(chip, CHANNEL_Y), state_path=state_path)
 
 
 def main(argv=None):

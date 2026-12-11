@@ -8,7 +8,7 @@ Al abrir aparece un menú con tres modos (teclas 1, 2, 3):
 
 | Modo | Qué muestra |
 |---|---|
-| **Montura** | Solo el control PTZ: velocidades, posición de los ejes X e Y (diales), ir a, límites del tilt, mando. Se conecta solo si la Raspberry responde. Aquí irán mapas, calibración al norte, etc. |
+| **Montura** | Solo el control PTZ: velocidades, posición de los ejes X e Y (diales), ir a, aparcar, límites del tilt, mando. Se conecta solo si la Raspberry responde. Aquí irán mapas, calibración al norte, etc. |
 | **Cámara** | Solo la cámara: vista en vivo, histograma, exposición, ganancia, formato, foto FITS/PGM y video `.ser`. |
 | **Montura completa** | Cámara y montura en una ventana. Una sola barra: **Buscar** encuentra la Raspberry y conecta; **Conectar** / **Desconectar** manejan las dos. La montura funciona aunque la Pi no tenga la cámara enchufada; la cámara se reintenta sola cada 8 s. La división entre los paneles se arrastra. |
 
@@ -49,6 +49,20 @@ Prueba (no cambia Windows ni usa la red):
 python app/test_direct.py
 ```
 
+## Aparcar y encender
+
+El botón **Aparcar** (bajo *Ir* y *Centrar*) es el apagado correcto de la montura: X va al
+centro, después Y sube a +90° (mirando al cielo) a 15 °/s y los servos se sueltan, con la cámara
+apoyada sobre la PTZ. Ahí se puede cortar la energía. El botón pasa a **Encender**, que baja Y a
+0° (horizonte) sin saltos. Mientras está aparcada, las flechas, el mando, *Ir* y *Centrar* no la
+mueven (el log lo avisa) y en pantalla completa el panel dice *aparcada* donde va la velocidad.
+**STOP** cancela el aparcado a mitad de camino.
+
+La secuencia la hace la Raspberry: termina aunque se cierre el programa, y recuerda que quedó
+aparcada aunque se reinicie. Fuera del aparcado el eje Y nunca se suelta solo (sostiene la
+cámara); X sí, a los 3 s quieto. Detalles en [asicam/README.md](../asicam/README.md). Con el
+Arduino de respaldo el botón queda gris: su firmware no sabe aparcar.
+
 Teclado: las **flechas** mueven la montura y **Espacio** la detiene, salvo mientras se escribe
 en un campo (exposición, puerto…). Un clic en cualquier otra parte devuelve las flechas a la
 montura.
@@ -66,7 +80,7 @@ de una pantalla 1080p):
 | Red | Lo que llega de la cámara, en Mbit/s |
 | FPS | Cuadros por segundo recibidos (0 si dejan de llegar) |
 | Exposición, Ganancia | Los valores del último cuadro (*auto* si están en automático) |
-| Velocidad | La de la montura en °/s, o *sin montura* si no está conectada |
+| Velocidad | La de la montura en °/s, *sin montura* si no está conectada, o *aparcada* |
 | Lupa | Prende y apaga el cuadro de zoom |
 
 Las agujas se ponen grises si la montura no contesta. La montura se sigue manejando:
@@ -134,8 +148,8 @@ hay puertos COM.
 python app/ufomount.py --simulate --selftest
 ```
 
-Recorre el menú y los tres modos como un usuario (33 pruebas): conexión, iconos, foco del teclado,
-flechas, doble clic a pantalla completa, video y panel en pantalla completa (diales, red, FPS,
+Recorre el menú y los tres modos como un usuario (39 pruebas): conexión, iconos, foco del teclado,
+flechas, aparcar y encender (solo con el simulador), doble clic a pantalla completa, video y panel en pantalla completa (diales, red, FPS,
 exposición, ganancia, velocidad y cuánto tapa), zoom del centro (lupa, tamaño, aumento, tecla Z),
 velocidad, Esc. Sin
 `--simulate` se prueba contra la Pi real: **mueve los servos** un poco y los deja centrados.

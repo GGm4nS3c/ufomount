@@ -665,7 +665,9 @@ class App:
             log.info("PTZ desactivado: no existe %s (falta dtoverlay=pwm-2chan)", a.ptz_chip)
             return
         try:
-            svc = P.PtzService(P.make_ptz(sim, a.ptz_chip), a.bind, a.ptz_port, a.ptz_port)
+            # el aparcado se recuerda junto a los ajustes (con sudo, ~ seria /root)
+            state = os.path.join(os.path.dirname(os.path.abspath(a.config)), "ptz-state.json")
+            svc = P.PtzService(P.make_ptz(sim, a.ptz_chip, state), a.bind, a.ptz_port, a.ptz_port)
             svc.start()
         except OSError as e:
             if a.ptz == "on":

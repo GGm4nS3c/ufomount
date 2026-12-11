@@ -6,8 +6,9 @@ Uso:
     python asicam/tools/check_ptz.py 192.168.200.159     # contra la Pi (MUEVE los servos)
 
 Contra la Pi los movimientos son chicos y lentos alrededor del centro
-(X 1450-1600 us, Y 1450-1550 us). Al terminar deja los ajustes por defecto
-del firmware (limites, velocidad, IDLE 3000, WDT 0) y los servos sueltos.
+(X 1450-1600 us, Y 1450-1550 us), salvo la prueba de aparcar: Y sube a +90
+(cielo) y vuelve a 0. Al terminar deja los ajustes por defecto (limites,
+velocidad, IDLE 3000, WDT 0), X suelto e Y sostenido en el centro.
 """
 
 import argparse
@@ -84,13 +85,16 @@ class Conn:
         return None
 
     def status(self):
-        m = STATUS_RE.match(self.cmd("STATUS") or "")
+        line = self.cmd("STATUS") or ""
+        m = STATUS_RE.match(line)
         if not m:
             return None
         v = [int(g) for g in m.groups()]
+        extra = dict(re.findall(r" (holdX|holdY|park)=(\w+)", line))   # solo la Raspberry
         return {"attX": v[0], "attY": v[1], "X": v[2], "tX": v[3], "minX": v[4], "maxX": v[5],
                 "Y": v[6], "tY": v[7], "minY": v[8], "maxY": v[9], "rateX": v[10], "rateY": v[11],
-                "idle": v[12]}
+                "idle": v[12], "holdX": extra.get("holdX"), "holdY": extra.get("holdY"),
+                "park": extra.get("park")}
 
     def wait_note(self, prefix, timeout):
         end = time.monotonic() + timeout
@@ -236,9 +240,14 @@ def run(host, port, ctrl_port):
     c.cmd("WDT 0")
     check("IDLE 400", c.cmd("IDLE 400") == "OK IDLE 400")
     tx = c.wait_note("AUTO DETACHX", 2.0)
-    ty = c.wait_note("AUTO DETACHY", 2.0)
+    ty = c.wait_note("AUTO DETACHY", 1.0)
     st = c.status()
-    check("AUTO DETACH de ambos ejes en reposo", tx and ty and st and st["attX"] == 0 and st["attY"] == 0)
+    check("AUTO DETACH de X en reposo; Y sostiene la camara", tx and not ty and st and st["attX"] == 0
+          and st["attY"] == 1 and st["holdX"] == "0" and st["holdY"] == "1", str(st))
+    check("HOLDY 0", c.cmd("HOLDY 0") == "OK HOLDY 0" and c.cmd("HOLDY 2") == "ERR HOLDY: 0 o 1")
+    ty = c.wait_note("AUTO DETACHY", 2.0)
+    check("con HOLDY 0 tambien se suelta Y", ty and c.status()["attY"] == 0)
+    c.cmd("HOLDY 1")
     c.cmd("IDLE 3000")
     t0 = time.monotonic()
     r = c.cmd("ATTACH")
@@ -283,18 +292,56 @@ def run(host, port, ctrl_port):
     except OSError as e:
         check("canal JSON", False, str(e))
 
-    print("10) Vuelta al centro y ajustes por defecto")
+    print("10) Aparcar y encender")
     c3.cmd("RATE 500")
     c3.cmd("LIMY 944 1833")
+    c3.cmd("X 1550")
+    c3.wait_still("X")
+    c3.cmd("WDT 300")                       # aparcar sigue aunque el cliente calle
+    t0 = time.monotonic()
+    check("PARK", c3.cmd("PARK") == "OK PARK")
+    st = c3.status()
+    check("aparcando: primero X al centro", st and st["park"] == "aparcando" and st["tY"] != 2500, str(st))
+    t = c3.wait_note("PARKED", 20)          # callados: solo leemos avisos
+    st = c3.status()
+    check("aparcada: X centro, Y +90 (fuera de LIMY), ambos sueltos, sin watchdog",
+          t and st and st["X"] == 1500 and st["Y"] == 2500 and st["attX"] == 0 and st["attY"] == 0
+          and st["park"] == "aparcada" and st["maxY"] == 1833, "%.1f s, %s" % ((t or t0) - t0, st))
+    check("PARK aparcada no hace nada", c3.cmd("PARK") == "OK PARK ya aparcada")
+    c3.cmd("LIMY 944 1833")                 # la GUI lo manda al conectar
+    st = c3.status()
+    check("LIMY no la mueve aparcada", st and st["tY"] == 2500 and st["attY"] == 0, str(st))
+    try:
+        s = json_cmd(host, ctrl_port, cmd="status")
+        check("status JSON dice aparcada", (s.get("ptz") or {}).get("park") == "aparcada", str(s.get("ptz")))
+    except OSError as e:
+        check("status JSON dice aparcada", False, str(e))
+    t0 = time.monotonic()
+    check("UNPARK", c3.cmd("UNPARK") == "OK UNPARK")
+    t = c3.wait_note("UNPARKED", 20)
+    st = c3.status()
+    check("encendida: Y en 0 (horizonte) y sostenido", t and st and st["Y"] == 1500 and st["X"] == 1500
+          and st["attY"] == 1 and st["park"] == "no", "%.1f s, %s" % ((t or t0) - t0, st))
+    c3.cmd("WDT 0")
+    c3.cmd("PARK")
+    time.sleep(0.5)
+    r = c3.cmd("STOP")
+    st1 = c3.status()
+    time.sleep(0.4)
+    st2 = c3.status()
+    check("STOP cancela el aparcado", (r or "").startswith("OK STOP") and st2 and st2["park"] == "no"
+          and st2["X"] == st1["X"] == st2["tX"], str(st2))
+
+    print("11) Vuelta al centro y ajustes por defecto")
     c3.cmd("X 1500")
     c3.cmd("Y 1500")
     c3.wait_still("X")
     c3.wait_still("Y")
-    for line in ("IDLE 3000", "WDT 0", "LIMX 500 2500", "DETACH"):
+    for line in ("IDLE 3000", "WDT 0", "LIMX 500 2500", "DETACHX"):
         c3.cmd(line)
     st = c3.status()
-    check("centro, sueltos, valores por defecto", st and st["X"] == 1500 and st["Y"] == 1500
-          and st["attX"] == 0 and st["attY"] == 0 and st["rateX"] == 500 and st["idle"] == 3000, str(st))
+    check("centro, X suelto, Y sostenido, valores por defecto", st and st["X"] == 1500 and st["Y"] == 1500
+          and st["attX"] == 0 and st["attY"] == 1 and st["rateX"] == 500 and st["idle"] == 3000, str(st))
     c3.close()
 
 

@@ -27,7 +27,7 @@ BG = "#14191F"
 PANEL = "#232C34"
 
 NAMES = ["search", "plug", "unplug", "direct", "fullscreen", "home", "refresh", "play", "stop",
-         "close", "camera", "folder", "target", "go", "check", "undo", "zoom", "logo"]
+         "close", "camera", "folder", "target", "go", "check", "undo", "zoom", "park", "power", "logo"]
 
 
 def rgba(color, alpha=1.0):
@@ -233,6 +233,12 @@ def shapes(name, color=TEXT):
     if name == "zoom":         # lupa con un +: ampliar
         return [Circle(6.5, 6.5, 4.6, c, w=W), Line(9.9, 9.9, 14.4, 14.4, 2.3, c),
                 Line(4.4, 6.5, 8.6, 6.5, 1.5, c), Line(6.5, 4.4, 6.5, 8.6, 1.5, c)]
+    if name == "park":         # letrero de estacionamiento: aparcar la montura
+        return [Rect(1.2, 1.2, 14.8, 14.8, c, r=2.2, w=1.4), Line(6, 4.2, 6, 12.4, 2.0, c),
+                Circle(8.2, 6.9, 2.4, c, w=1.8, a0=-90, a1=90), Line(6, 4.5, 8.2, 4.5, 1.8, c),
+                Line(6, 9.3, 8.2, 9.3, 1.8, c)]
+    if name == "power":        # encender
+        return [Circle(8, 8.8, 5.6, rgba(OK), w=1.9, a0=125, a1=55), Line(8, 1.4, 8, 7.8, 2.0, rgba(OK))]
     if name == "logo":
         return _logo()
     raise KeyError(name)

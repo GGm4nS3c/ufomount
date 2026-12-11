@@ -34,6 +34,7 @@ import gc
 import json
 import math
 import os
+import re
 import socket
 import sys
 import threading
@@ -57,7 +58,7 @@ import ptz_gui as PTZ  # noqa: E402
 from asicam_client import discover  # noqa: E402
 
 APP = "UFOMOUNT"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 CONFIG_PATH = Path.home() / ".ufomount_app.json"
 PTZ_PORT = 5000
 CAM_CTRL_PORT = 5300
@@ -425,8 +426,127 @@ class Embed(tk.Frame):
         return row0[0] if row0 else None
 
 
+PARK_RE = re.compile(r" park=(\w+)")
+PARK_TEXT = {"no": ("Aparcar", "park"), "aparcando": ("Aparcando…", "park"),
+             "aparcada": ("Encender", "power"), "encendiendo": ("Encendiendo…", "power")}
+
+
 class PiPtz(PTZ.PtzGui):
-    """La interfaz PTZ de siempre, solo por red: la montura es la Raspberry."""
+    """La interfaz PTZ de siempre, solo por red: la montura es la Raspberry.
+
+    Suma el boton Aparcar / Encender (la Raspberry hace la secuencia sola):
+    aparcar = X al centro, Y a +90 (cielo) y soltar los servos, con la camara
+    apoyada sobre la PTZ; encender = Y a 0 (horizonte). Aparcada, no se mueve
+    con las flechas ni el mando hasta Encender.
+    """
+
+    park_state = None        # "no", "aparcando", "aparcada", "encendiendo"; None = sin dato
+    _park_warn_t = 0.0
+    _park_sent = 0.0         # time.time() del ultimo PARK/UNPARK (el STATUS tarda en reflejarlo)
+
+    def _build_ui(self, port):
+        super()._build_ui(port)
+        center = self._find_button(self.root, "Centrar")
+        row = tk.Frame(center.master.master, bg=PTZ.C_PANEL)
+        row.pack(fill="x", pady=(0, 4), after=center.master)
+        self.park_btn = ttk.Button(row, text="Aparcar", command=self.park_toggle)
+        self.park_btn.pack(fill="x")
+        self.park_btn._ufo_icon = None
+        self._show_park()
+
+    @classmethod
+    def _find_button(cls, w, text):
+        for child in w.winfo_children():
+            if isinstance(child, ttk.Button) and str(child.cget("text")) == text:
+                return child
+            found = cls._find_button(child, text)
+            if found is not None:
+                return found
+        return None
+
+    def _show_park(self):
+        st = self.park_state
+        text, icon = PARK_TEXT.get(st, ("Aparcar", "park"))
+        ok = self.link.connected and st in ("no", "aparcada")
+        try:
+            if str(self.park_btn.cget("text")) != text:
+                self.park_btn.configure(text=text)
+            if self.park_btn._ufo_icon != icon:
+                icons.put(self.park_btn, icon)
+                self.park_btn._ufo_icon = icon
+            self.park_btn.configure(state="normal" if ok else "disabled")
+        except tk.TclError:
+            pass
+
+    def park_toggle(self):
+        st = self.park_state
+        if not self.link.connected:
+            self.log_line("no conectado", "warn")
+        elif st == "aparcada":
+            if self.send("UNPARK"):
+                self.log_line("encendiendo: Y a 0° (horizonte) a 15 °/s", "info")
+                self.park_state = "encendiendo"
+                self._park_sent = time.time()
+        elif st == "no":
+            self.stop_all()
+            if self.send("PARK"):
+                self.log_line("aparcando: X al centro, luego Y a +90° (cielo) a 15 °/s y se sueltan "
+                              "los servos. STOP lo cancela", "info")
+                self.park_state = "aparcando"
+                self._park_sent = time.time()
+        self._show_park()
+
+    def parked(self):
+        """True si la montura esta aparcada o en camino: no se mueve a mano."""
+        return self.park_state in ("aparcando", "aparcada", "encendiendo")
+
+    def _park_block(self):
+        if not self.parked():
+            return False
+        if time.monotonic() - self._park_warn_t > 3:
+            self._park_warn_t = time.monotonic()
+            self.log_line("la montura está aparcada: pulsa Encender" if self.park_state == "aparcada"
+                          else "espera a que termine de %s (STOP lo cancela)" % (
+                              "aparcar" if self.park_state == "aparcando" else "encender"), "warn")
+        return True
+
+    def jog_start(self, axis, direction, src):
+        if self._park_block():
+            return
+        super().jog_start(axis, direction, src)
+
+    def _goto_pair(self, x_us, y_us):
+        if self._park_block():
+            return
+        super()._goto_pair(x_us, y_us)
+
+    def _pad_drive(self, axis, s):
+        if s != 0.0 and self.parked():
+            self._park_block()
+            self._pad_release(axis)
+            return
+        super()._pad_drive(axis, s)
+
+    def _apply_status(self, m):
+        super()._apply_status(m)
+        pm = PARK_RE.search(m.string)
+        st = pm.group(1) if pm else None          # el Arduino no sabe aparcar
+        if time.time() - self._park_sent < PTZ.CMD_SETTLE_S:
+            st = self.park_state                  # STATUS de antes del PARK/UNPARK
+        if st != self.park_state:
+            if st == "aparcada" and self.park_state is None:
+                self.log_line("la montura está aparcada: pulsa Encender para usarla", "warn")
+            elif st == "aparcada":
+                self.log_line("aparcada: servos sueltos, la cámara apoyada. Ya se puede apagar", "info")
+            elif st == "no" and self.park_state == "encendiendo":
+                self.log_line("encendida: mirando al horizonte", "info")
+            self.park_state = st
+        self._show_park()
+
+    def disconnect(self, reason):
+        super().disconnect(reason)
+        self.park_state = None
+        self._show_park()
 
     def _ports(self):
         ports = []
@@ -1112,7 +1232,9 @@ class ModeWindow:
             else:
                 out["Exposición"] = (CAM.fmt_exp(f.exposure_us) + (" auto" if f.auto_exposure else ""), C_TEXT)
                 out["Ganancia"] = ("%d%s" % (f.gain, " auto" if f.auto_gain else ""), C_TEXT)
-        if p.link.connected and p.pong_ok:
+        if p.link.connected and p.pong_ok and p.parked():
+            out["Velocidad"] = (p.park_state, C_WARN)      # aparcada: no se mueve hasta Encender
+        elif p.link.connected and p.pong_ok:
             out["Velocidad"] = ("%g °/s" % p.speed_var.get(), C_TEXT)
         else:
             out["Velocidad"] = ("sin montura", C_WARN)
@@ -1420,6 +1542,32 @@ class SelfTest:
         self.check(label, moved and p.cur[axis] == v1 and p.jogging[axis] == 0,
                    "%s %d -> %d us" % (axis, v0, p.cur[axis]))
 
+    def _park_test(self, w, p):
+        b = p.park_btn
+        self.check("botón Aparcar bajo Centrar", str(b.cget("text")) == "Aparcar" and str(b.cget("state")) == "normal"
+                   and bool(str(b.cget("image"))), "%s / %s" % (b.cget("text"), b.cget("state")))
+        b.invoke()
+        ok = yield from self.wait(lambda: p.park_state == "aparcada", 25)
+        yield from self.sleep(0.4)
+        self.check("Aparcar: X al centro, Y a +90° y los servos sueltos", ok and p.cur["X"] == 1500
+                   and p.cur["Y"] == 2500 and not p.att["X"] and not p.att["Y"],
+                   "X=%d Y=%d att=%s" % (p.cur["X"], p.cur["Y"], p.att))
+        self.check("el botón pasa a Encender", str(b.cget("text")) == "Encender" and str(b.cget("state")) == "normal")
+        y0 = p.cur["Y"]
+        self.key(w.root, "Down", True)
+        yield from self.sleep(0.6)
+        self.key(w.root, "Down", False)
+        p.center()
+        yield from self.sleep(0.6)
+        self.check("aparcada no se mueve con flechas ni Centrar", p.cur["Y"] == y0 and not p.att["Y"]
+                   and p.jogging["Y"] == 0, "Y=%d" % p.cur["Y"])
+        b.invoke()
+        ok = yield from self.wait(lambda: p.park_state == "no" and p.cur["Y"] == 1500, 25)
+        yield from self.sleep(0.4)
+        self.check("Encender: Y a 0° (horizonte) y sostenido", ok and p.att["Y"] and p.cur["Y"] == 1500,
+                   "Y=%d att=%s" % (p.cur["Y"], p.att))
+        self.check("el botón vuelve a Aparcar", str(b.cget("text")) == "Aparcar")
+
     def _script(self):
         print("SELFTEST: servidor %s" % self.host, flush=True)
 
@@ -1456,6 +1604,8 @@ class SelfTest:
         self.check("clic fuera de un campo devuelve las flechas a la montura",
                    w.root.focus_get() is w.root, repr(w.root.focus_get()))
         yield from self._jog_by_key("flecha derecha mueve X y frena al soltar", w.root, p, "Right", "X")
+        if self.host in ("127.0.0.1", "localhost"):     # sube Y a +90: solo con el simulador
+            yield from self._park_test(w, p)
         p.center()
         yield from self.wait(lambda: self._settled(p, "X") and self._settled(p, "Y"), 6)
         w.to_menu()
