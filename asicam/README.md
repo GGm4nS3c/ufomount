@@ -127,18 +127,33 @@ protocolo, por eso la GUI PTZ (`scripts/ptz_gui.py`, `UfomountPTZ.exe`) lo encue
 Alimentación, en secuencia: fuente de 24 V DC → inyector PoE pasivo (le suma la red) → cable
 de red → splitter PoE pasivo en la montura → XL4016 a 7,5 V (6 A) → servos X e Y. De la salida
 del XL4016 sale también un MP1584 ajustado a 5,1–5,2 V (5,15 V) que alimenta la Pi, por USB-C
-o por los pines 2/4. La Pi suma unos 1,5–2 A a los 7,5 V: si marca subtensión al mover los
+o por los pines 2/4.
+
+Todo sale de los dos bornes del XL4016, cada cable por separado:
+
+| Borne | Cables |
+|---|---|
+| OUT+ | 3 rojos: V+ del servo X, V+ del servo Y, IN+ del MP1584 |
+| OUT− | 4 negros: GND del servo X, GND del servo Y, IN− del MP1584 y uno delgado al pin 14 de la Pi |
+
+Así la corriente de los motores (hasta 3,6 A por servo en marcha, 5–7 A trabado) vuelve directo
+al XL4016 y no pasa por la Pi. El cable al pin 14 no lleva esa corriente: solo da a la Pi la
+referencia de tierra para las señales. Hoy la Pi ya tiene tierra por el MP1584 y el USB-C, pero
+ese cable conviene dejarlo: es más directo y sigue sirviendo si la Pi se alimenta de otra forma.
+Con tantos cables por borne, revisar que queden bien apretados (o usar terminales u horquillas). La Pi suma unos 1,5–2 A a los 7,5 V: si marca subtensión al mover los
 servos (`vcgencmd get_throttled` distinto de `0x0`), conviene tomar la entrada del MP1584 de
 los 24 V. Con un PoE pasivo de 2 pares la red queda en 100 Mbps (unos 5 fps a 1080p); para los
 14 fps hace falta PoE pasivo gigabit o un cable de red aparte para la Pi.
 
-Señales (el rojo de los servos sigue en los 7,5 V, nunca en la Pi):
+Cables de cada servo (franja blanca = señal, central = V+, el restante = GND):
 
-| Servo | Cable | Pin de la Pi |
+| Servo | Cable | Va a |
 |---|---|---|
-| X (pan) | señal | pin 12 (GPIO18, PWM canal 0) |
-| Y (tilt) | señal | pin 33 (GPIO13, PWM canal 1) |
-| ambos | negativo | pin 14 o 34 (GND) |
+| X (pan) | señal | pin 12 de la Pi (GPIO18, PWM canal 0) |
+| Y (tilt) | señal | pin 33 de la Pi (GPIO13, PWM canal 1) |
+| ambos | V+ | OUT+ del XL4016, nunca a la Pi |
+| ambos | GND | OUT− del XL4016, nunca solo a un pin de la Pi |
+| (referencia) | cable delgado | de OUT− al pin 14 de la Pi (GND); el pin 34 queda libre |
 
 Los GX3350 funcionan con la señal de 3,3 V de la Pi. Una resistencia de 470 Ω a 1 kΩ en serie
 con cada señal protege el GPIO ante un cable mal puesto (opcional).

@@ -30,7 +30,6 @@
   <rect class="box" x="30" y="55" width="170" height="70" rx="8"/>
   <text x="115" y="84" class="t" text-anchor="middle">Fuente 24 V DC</text>
   <text x="115" y="104" class="s" text-anchor="middle">entrada de la cadena</text>
-  <path class="gnd" d="M115 125 V133 M105 133 H125 M109 137 H121 M113 141 H117"/>
 
   <!-- red -->
   <rect class="box" x="30" y="150" width="170" height="65" rx="8"/>
@@ -56,7 +55,7 @@
   <text x="685" y="118" class="t" text-anchor="middle">PoE pasivo</text>
   <text x="685" y="138" class="s" text-anchor="middle">splitter</text>
   <text x="685" y="156" class="s" text-anchor="middle">(en la montura)</text>
-  <text x="764" y="186" class="tiny" text-anchor="end">LAN</text>
+  <text x="694" y="50" class="tiny" text-anchor="end">LAN</text>
 
   <!-- 24 V: splitter -> XL4016 -->
   <path class="w24" d="M770 90 H830"/>
@@ -66,31 +65,33 @@
   <rect class="box" x="830" y="50" width="170" height="80" rx="8"/>
   <text x="915" y="78" class="t" text-anchor="middle">XL4016 (buck)</text>
   <text x="915" y="98" class="s" text-anchor="middle">salida 7,5 V · 6 A</text>
-  <text x="915" y="115" class="s" text-anchor="middle">servos + MP1584</text>
-  <path class="gnd" d="M915 130 V138 M905 138 H925 M909 142 H921 M913 146 H917"/>
+  <text x="866" y="119" class="tiny" text-anchor="middle">OUT+</text>
+  <text x="945" y="119" class="tiny" text-anchor="middle">OUT−</text>
+  <rect x="844" y="124" width="44" height="12" rx="2" fill="#E53935" stroke="#B71C1C" stroke-width="1"/>
+  <rect x="916" y="124" width="58" height="12" rx="2" fill="#424242" stroke="#212121" stroke-width="1"/>
 
-  <!-- 7,5 V: XL4016 -> servos y MP1584 -->
-  <path class="w75" d="M1000 90 H1050 V225"/>
-  <path class="w75" d="M1050 225 H355 V560"/>
-  <path class="w75" d="M560 225 V250"/>
-  <circle cx="560" cy="225" r="5" fill="#E53935"/>
-  <path class="w75" d="M870 225 V250"/>
-  <circle cx="1050" cy="225" r="5" fill="#E53935"/>
-  <circle cx="870" cy="225" r="5" fill="#E53935"/>
-  <text x="885" y="217" font-size="11" fill="#C62828">V+ (rojo) de los servos</text>
-  <text x="1058" y="200" font-size="11" fill="#C62828">7,5 V</text>
-  <text x="361" y="552" font-size="11" fill="#C62828">IN 7,5 V</text>
+  <!-- 7,5 V: tres cables rojos desde el borne OUT+ (servo Y, servo X, MP1584) -->
+  <path class="w75" d="M852 136 V222 H355 V560"/>
+  <path class="w75" d="M866 136 V232 H570 V250"/>
+  <path class="w75" d="M880 136 V250"/>
+  <!-- GND: cuatro cables negros desde el borne OUT- (servo Y, servo X, pin 14, MP1584) -->
+  <path class="wg" d="M924 136 V250"/>
+  <path class="wg" d="M938 136 V240 H610 V250"/>
+  <path class="wg" d="M952 136 V246 H720 V400 H626 V426" stroke-width="1.4"/>
+  <path class="wg" d="M966 136 V146 H1200 V722 H320 V640"/>
+  <text x="361" y="552" font-size="11" fill="#C62828">IN+ 7,5 V</text>
+  <text x="326" y="656" font-size="11" fill="#212121">IN−</text>
 
   <!-- ================= servos ================= -->
   <rect class="box" x="500" y="250" width="200" height="80" rx="8"/>
   <text x="600" y="280" class="t" text-anchor="middle">Servo X · pan 270°</text>
   <text x="600" y="300" class="s" text-anchor="middle">GX3350 (X50 Pro)</text>
-  <text x="600" y="317" class="tiny" text-anchor="middle">V+ arriba · señal y GND abajo</text>
+  <text x="600" y="317" class="tiny" text-anchor="middle">V+ y GND arriba · señal abajo</text>
 
   <rect class="box" x="740" y="250" width="200" height="80" rx="8"/>
   <text x="840" y="280" class="t" text-anchor="middle">Servo Y · tilt 180°</text>
   <text x="840" y="300" class="s" text-anchor="middle">GX3350 (X50 Pro)</text>
-  <text x="840" y="317" class="tiny" text-anchor="middle">V+ arriba · señal y GND abajo</text>
+  <text x="840" y="317" class="tiny" text-anchor="middle">V+ y GND arriba · señal abajo</text>
 
   <!-- ================= Raspberry Pi 4 ================= -->
   <rect x="470" y="420" width="460" height="270" rx="14" fill="#1E6B3A" stroke="#0F3D22" stroke-width="2"/>
@@ -112,7 +113,7 @@
   <text x="530" y="670" text-anchor="middle" class="onpi">USB-C</text>
 
   <!-- red: splitter -> Ethernet de la Pi -->
-  <path class="wd" d="M770 190 H1020 V219 A6 6 0 0 1 1020 231 V451 H944"/>
+  <path class="wd" d="M700 55 V40 H1240 V451 H944"/>
   <text x="982" y="443" text-anchor="middle" font-size="10" fill="#455A64">Ethernet</text>
 
   <!-- MP1584 -->
@@ -120,7 +121,6 @@
   <text x="350" y="588" class="t" text-anchor="middle">MP1584 (buck)</text>
   <text x="350" y="608" class="s" text-anchor="middle">salida 5,15 V</text>
   <text x="350" y="625" class="tiny" text-anchor="middle">ajustar 5,1–5,2 V</text>
-  <path class="gnd" d="M290 640 V648 M280 648 H300 M284 652 H296 M288 656 H292"/>
   <!-- 5,15 V -> USB-C de la Pi (abajo) -->
   <path class="w5" d="M380 640 V712 H530 V700"/>
   <text x="455" y="706" text-anchor="middle" font-size="11" fill="#8E24AA">5,15 V</text>
@@ -132,23 +132,20 @@
   <text x="1080" y="586" class="s" text-anchor="middle">ASI220MM Mini · USB 2.0</text>
 
   <!-- ================= señales de los servos ================= -->
-  <!-- servo X: señal -> pin 12, GND -> pin 14 -->
+  <!-- servo X: señal -> pin 12 -->
   <path class="wx" d="M610 330 V426"/>
-  <path class="wg" d="M626 330 V426"/>
   <rect x="603" y="352" width="14" height="28" fill="#FFFFFF" stroke="#F08A2E" stroke-width="2" stroke-dasharray="4 3"/>
   <text x="597" y="364" text-anchor="end" class="tiny">470 Ω–1 kΩ</text>
   <text x="597" y="377" text-anchor="end" class="tiny">(opcional)</text>
   <text x="604" y="346" text-anchor="end" font-size="12" fill="#C25E0A">pin 12 · GPIO18</text>
-  <text x="632" y="408" font-size="12" fill="#212121">pin 14 · GND</text>
+  <text x="634" y="415" font-size="12" fill="#212121">pin 14 · GND (referencia)</text>
 
-  <!-- servo Y: señal -> pin 33 (por debajo del conector), GND -> pin 34 -->
+  <!-- servo Y: señal -> pin 33 (por debajo del conector) -->
   <path class="wy" d="M900 330 V506 H786 V494"/>
-  <path class="wg" d="M786 330 V426"/>
   <rect x="893" y="352" width="14" height="28" fill="#FFFFFF" stroke="#1E88E5" stroke-width="2" stroke-dasharray="4 3"/>
   <text x="913" y="364" class="tiny">470 Ω–1 kΩ</text>
   <text x="913" y="377" class="tiny">(opcional)</text>
   <text x="906" y="408" font-size="12" fill="#1565C0">pin 33 · GPIO13</text>
-  <text x="780" y="384" text-anchor="end" font-size="12" fill="#212121">pin 34 · GND</text>
 
   <!-- ventilador de la caja: pin 4 (+5 V) y pin 6 (GND) -->
   <rect class="box" x="368" y="372" width="94" height="60" rx="8"/>
@@ -228,8 +225,8 @@
     <text x="770" y="437" text-anchor="middle" font-size="8" fill="#B0BEC5">32</text>
     <circle cx="786" cy="464" r="5.5" fill="#1E88E5" stroke="#FFFFFF" stroke-width="1.5"/>
     <text x="786" y="485" text-anchor="middle" font-size="8.5" font-weight="700" fill="#FFFFFF">33</text>
-    <circle cx="786" cy="448" r="5.5" fill="#424242" stroke="#FFFFFF" stroke-width="1.5"/>
-    <text x="786" y="437" text-anchor="middle" font-size="8.5" font-weight="700" fill="#FFFFFF">34</text>
+    <circle class="pin" cx="786" cy="448" r="4.5"/>
+    <text x="786" y="437" text-anchor="middle" font-size="8" fill="#B0BEC5">34</text>
     <circle class="pin" cx="802" cy="464" r="4.5"/>
     <text x="802" y="485" text-anchor="middle" font-size="8" fill="#B0BEC5">35</text>
     <circle class="pin" cx="802" cy="448" r="4.5"/>
@@ -253,18 +250,18 @@
     <path class="w5" d="M320 730 H350"/><text x="356" y="734">5,15 V</text>
     <path class="wx" d="M420 730 H450"/><text x="456" y="734">señal X</text>
     <path class="wy" d="M520 730 H550"/><text x="556" y="734">señal Y</text>
-    <path class="wg" d="M620 730 H650"/><text x="656" y="734">GND</text>
-    <path class="wd" d="M705 730 H735"/><text x="741" y="734">red / USB</text>
-    <path class="gnd" d="M830 723 V729 M820 729 H840 M824 733 H836 M828 737 H832"/><text x="848" y="734">GND común: todos los negativos unidos</text>
+    <path class="wg" d="M620 730 H650"/><text x="656" y="734">GND (negativo)</text>
+    <path class="wd" d="M760 730 H790"/><text x="796" y="734">red / USB</text>
+    <text x="880" y="734">Cada cable sale de su borne; los cruces sin punto no se tocan</text>
   </g>
 
   <!-- ================= notas ================= -->
   <rect x="30" y="756" width="1240" height="196" rx="8" fill="#FAFAFA" stroke="#CFD8DC"/>
   <text x="46" y="780" font-size="13" font-weight="700" fill="#263238">Notas</text>
   <g font-size="12" fill="#263238">
-    <text x="46" y="804">1. Secuencia: fuente 24 V DC → inyector PoE pasivo (suma la red) → cable → splitter en la montura → XL4016 7,5 V 6 A → servos X e Y; del XL4016 sale también el MP1584 (5,15 V) → Pi.</text>
+    <text x="46" y="804">1. Secuencia: fuente 24 V DC → inyector PoE pasivo → cable → splitter → XL4016 7,5 V 6 A. Del OUT+ salen 3 rojos (servo X, servo Y, MP1584) y del OUT− 4 negros (servo X, servo Y, MP1584, pin 14).</text>
     <text x="46" y="826">2. PWM por hardware en /boot/config.txt (ya activado): <tspan font-family="Consolas, monospace">dtoverlay=pwm-2chan,pin=18,func=2,pin2=13,func2=4</tspan></text>
-    <text x="46" y="848">3. El rojo (V+) de los servos va solo a los 7,5 V: nunca a un pin de la Pi. Conectar y desconectar con la alimentación apagada.</text>
+    <text x="46" y="848">3. V+ y GND de los servos van a los bornes del XL4016, nunca a la Pi: así la corriente de los motores no pasa por ella. A la Pi solo llegan las señales y un cable delgado de OUT− al pin 14 (referencia).</text>
     <text x="46" y="870">4. MP1584 en 5,1–5,2 V con el potenciómetro fijado. La Pi suma ~1,5–2 A a los 7,5 V: si marca subtensión al mover los servos (<tspan font-family="Consolas, monospace">vcgencmd get_throttled</tspan> distinto de 0x0), tomar su entrada de los 24 V.</text>
     <text x="46" y="892">5. A la Pi por USB-C (conserva su protección) o por el pin 2 (+5 V) y un GND (sin protección); el 4 y el 6 los usa el ventilador. Resistencias de 470 Ω–1 kΩ en las señales: opcionales, protegen el GPIO.</text>
     <text x="46" y="914">6. Red: un PoE pasivo de 2 pares deja la red en 100 Mbps (unos 5 fps a 1080p). Para los 14 fps: inyector y splitter PoE pasivo gigabit, o un cable de red aparte para la Pi.</text>

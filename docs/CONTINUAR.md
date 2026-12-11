@@ -108,6 +108,10 @@ La búsqueda (UDP) encuentra también la Pi real si está en la red, y puede con
 
 - Pi 4 con Astroberry (Raspbian Buster de 32 bits, **Python 3.7**): el código de `asicam/pi` debe
   servir en 3.7.
+- Cableado y esquema: [asicam/README.md](../asicam/README.md) y `docs/img/esquema-raspberry.svg`.
+  Todo sale de los bornes del XL4016: 3 rojos de OUT+ (servos y MP1584) y 4 negros de OUT−
+  (servos, MP1584 y un cable delgado de referencia al pin 14). La Pi solo recibe las señales
+  (pines 12 y 33), esa referencia y sus 5,15 V por USB-C.
 - El servicio `asicam` arranca solo. Puertos: PTZ TCP/UDP **5000**, control TCP/UDP **5300**, datos
   TCP **5301**. Instalación, cableado y protocolo: [asicam/README.md](../asicam/README.md).
 - Puede responder en **dos IP** con la misma MAC: tiene dos clientes DHCP (dhcpcd y NetworkManager).
