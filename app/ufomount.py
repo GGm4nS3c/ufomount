@@ -36,11 +36,14 @@ import math
 import os
 import re
 import socket
+import struct
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
 import traceback
+import zlib
 from pathlib import Path
 from tkinter import ttk
 
@@ -55,10 +58,13 @@ import asicam_gui as CAM  # noqa: E402
 import direct_link  # noqa: E402
 import icons  # noqa: E402
 import ptz_gui as PTZ  # noqa: E402
+import stacker  # noqa: E402
+
+np = CAM.np
 from asicam_client import discover  # noqa: E402
 
 APP = "UFOMOUNT"
-VERSION = "0.5.0"
+VERSION = "0.8.1"
 CONFIG_PATH = Path.home() / ".ufomount_app.json"
 PTZ_PORT = 5000
 CAM_CTRL_PORT = 5300
@@ -426,6 +432,411 @@ class Embed(tk.Frame):
         return row0[0] if row0 else None
 
 
+# ----------------------------------------------------------------------------
+# Exposicion clara: valores redondos, con su unidad
+# ----------------------------------------------------------------------------
+
+# 1, 1.2, 1.5, 2... por cada decada, en us: cada paso es ~25 % mas de luz
+EXP_STEPS = [m * 10 ** d // 10 for d in range(1, 8) for m in (10, 12, 15, 20, 25, 30, 40, 50, 60, 80)]
+EXP_STEPS = [32] + [us for us in EXP_STEPS if 32 < us < 10000000] + [10000000]
+
+
+def fmt_exp(us):
+    """Texto corto: "250 µs", "63.9 ms", "640 ms", "1.23 s" (nunca 1234.322)."""
+    if us < 1000:
+        return "%d µs" % us
+    v, unit = (us / 1e6, "s") if us >= 999500 else (us / 1e3, "ms")
+    txt = "%.*f" % (2 if v < 10 else 1 if v < 100 else 0, v)
+    return "%s %s" % (txt.rstrip("0").rstrip(".") if "." in txt else txt, unit)
+
+
+def parse_exp(text):
+    """us desde lo escrito: "250us", "20 ms", "1,5 s", "1/30"; sin unidad son ms. None si no."""
+    m = re.match(r"^\s*(\d+(?:[.,]\d*)?|[.,]\d+)\s*(?:/\s*(\d+(?:[.,]\d*)?))?\s*(µs|μs|us|ms|s|seg)?\s*$",
+                 text.lower())
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", "."))
+    if m.group(2):
+        den = float(m.group(2).replace(",", "."))
+        if den == 0:
+            return None
+        v /= den
+    unit = m.group(3) or ("s" if m.group(2) else "ms")      # 1/30 es de segundo, como en fotografia
+    return int(round(v * {"ms": 1e3, "s": 1e6, "seg": 1e6}.get(unit, 1)))
+
+
+STACK_MODES = [("Estrellas (alinea)", stacker.ALIGN), ("Paisaje (quieto)", stacker.STILL),
+               ("Trazas (máximo)", stacker.TRAILS)]
+STACK_BEST = (100, 90, 80, 70, 60, 50, 40, 30, 20)
+
+
+def gray_png(a):
+    """PNG de 8 bits en grises (bytes)."""
+    h, w = a.shape
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    rows = np.zeros((h, w + 1), np.uint8)              # cada fila empieza con el filtro 0
+    rows[:, 1:] = a
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows.tobytes(), 4)) + chunk(b"IEND", b""))
+
+
+def fmt_secs(s):
+    return "%d min %02d s" % (s // 60, s % 60) if s >= 60 else "%.3g s" % s
+
+
+class PiCam(CAM.AsiCamGui):
+    """La interfaz de la camara de siempre, con la exposicion en pasos redondos, el aviso de
+    la toma en curso sobre la imagen y el Live Stack."""
+
+    EXPO_MIN_S = 0.4         # con exposiciones mas cortas la imagen ya se ve moverse sola
+    EXPO_MS = 80
+    STACK_SAVE_MIN = 3       # con menos imagenes no vale la pena guardar al detener
+
+    _exp_text = ""
+
+    def __init__(self, root, **kw):
+        self.stack = None            # stacker.Stacker mientras se apila
+        self._hooked = None          # conexion a la que ya se engancho
+        self._rx_t = 0.0             # llegada del ultimo cuadro (o cambio de exposicion)
+        self._rx_n = self._rx_seen = 0
+        self._ready_t = 0.0          # hasta cuando mostrar "cuadro listo"
+        self._toast = ("", C_OK, 0.0)
+        self._exp_was = None
+        self.mount_moving = None     # funcion -> True si la montura se mueve (la pone la ventana)
+        self._moved_t = 0.0          # ultima vez que se la vio moverse
+        self.expo_text = ""          # lo que dice el aviso (tambien para la autoprueba)
+        super().__init__(root, **kw)
+        self._build_stack_ui()
+        c = self.canvas
+        self._expo = {"box": c.create_rectangle(0, 0, 0, 0, fill=C_HUD, outline=C_LINE, tags="expo", state="hidden"),
+                      "bar": c.create_rectangle(0, 0, 0, 0, fill=C_ACC, outline="", tags="expo", state="hidden"),
+                      "text": c.create_text(0, 0, text="", fill=C_TEXT, font=("Segoe UI", 10), anchor="nw",
+                                            tags="expo", state="hidden")}
+        self.root.after(self.EXPO_MS, self._expo_tick)
+        e = self.exp_entry
+        for w in e.master.winfo_children():        # la unidad ahora va dentro del campo
+            if isinstance(w, tk.Label) and w.cget("text") == "ms":
+                w.pack_forget()
+        self.exp_btns = []
+        for text, step in (("−", -1), ("+", 1)):
+            b = tk.Button(e.master, text=text, width=3, bd=0, bg=C_PANEL2, fg=C_TEXT, takefocus=0,
+                          activebackground=C_LINE, activeforeground=C_TEXT, disabledforeground=C_LINE,
+                          font=("Segoe UI", 10, "bold"), repeatdelay=400, repeatinterval=150,
+                          command=lambda s=step: self.exp_step(s))
+            b.pack(side="left", padx=(4, 0), after=self.exp_btns[-1] if self.exp_btns else e)
+            self.exp_btns.append(b)
+        for w in (e, self.exp_scale):
+            w.bind("<MouseWheel>", self._exp_wheel)
+        self._sync_exp_btns()
+
+    # ------------------------------------------------------------- Live Stack
+    def _build_stack_ui(self):
+        p = self.rec_lbl.master
+        head = next(w for w in p.winfo_children() if isinstance(w, ttk.Label) and w.cget("text") == "CAPTURA")
+        ttk.Label(p, text="LIVE STACK", style="Head.TLabel").pack(anchor="w", pady=(12, 4), before=head)
+        f = tk.Frame(p, bg=C_PANEL)
+        f.pack(fill="x", pady=2, before=head)
+        keep = load_cfg()
+        mode = next((name for name, k in STACK_MODES if k == keep.get("stack_mode")), STACK_MODES[0][0])
+        self.stack_mode = tk.StringVar(value=mode)
+        cb = ttk.Combobox(f, textvariable=self.stack_mode, values=[x[0] for x in STACK_MODES], width=19,
+                          state="readonly")
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._mode_changed())
+        self.stack_btn = tk.Button(f, text="Iniciar", bg=C_PANEL2, fg=C_TEXT, bd=0, padx=8, pady=4, takefocus=0,
+                                   activebackground=C_LINE, activeforeground=C_TEXT, command=self.toggle_stack)
+        self.stack_btn.pack(side="left", padx=(6, 0), fill="x", expand=True)
+        self.stack_new = tk.Button(f, text="De cero", bg=C_PANEL2, fg=C_TEXT, bd=0, padx=8, pady=4, takefocus=0,
+                                   activebackground=C_LINE, activeforeground=C_TEXT, disabledforeground=C_LINE,
+                                   state="disabled", command=lambda: self.stack and self.stack.restart())
+        self.stack_new.pack(side="left", padx=(4, 0))
+        f = tk.Frame(p, bg=C_PANEL)
+        f.pack(fill="x", pady=2, before=head)
+        tk.Label(f, text="Usar las mejores", bg=C_PANEL, fg=C_MUTED).pack(side="left")
+        best = load_cfg().get("stack_best", 80)
+        self.stack_best = tk.StringVar(value="%d %%" % (best if best in STACK_BEST else 80))
+        self.stack_best_cb = ttk.Combobox(f, textvariable=self.stack_best, values=["%d %%" % x for x in STACK_BEST],
+                                          width=6, state="readonly")
+        self.stack_best_cb.pack(side="left", padx=6)
+        self.stack_best_cb.bind("<<ComboboxSelected>>", lambda e: self._best_changed())
+        tk.Label(f, text="de las imágenes", bg=C_PANEL, fg=C_MUTED).pack(side="left")
+        f = tk.Frame(p, bg=C_PANEL)
+        f.pack(fill="x", pady=2, before=head)
+        self.stack_detail = tk.BooleanVar(value=bool(keep.get("stack_detail", self._stack_key() == stacker.STILL)))
+        ttk.Checkbutton(f, text="Realzar detalle tenue", variable=self.stack_detail,
+                        command=self._detail_changed).pack(side="left")
+        tk.Button(f, text="Ver carpeta", bg=C_PANEL2, fg=C_TEXT, bd=0, padx=8, pady=3, takefocus=0,
+                  activebackground=C_LINE, activeforeground=C_TEXT, command=self.open_folder).pack(side="right")
+        self.stack_lbl = tk.Label(p, text="", bg=C_PANEL, fg=C_MUTED, anchor="w", justify="left", wraplength=310)
+        self.stack_lbl.pack(fill="x", before=head)
+
+    def _stack_key(self):
+        return next((k for name, k in STACK_MODES if name == self.stack_mode.get()), stacker.ALIGN)
+
+    def _best(self):
+        return int(self.stack_best.get().split()[0])
+
+    def _mode_changed(self):
+        key = self._stack_key()
+        self.stack_detail.set(key == stacker.STILL)    # en paisaje ayuda mucho; en el cielo sube el ruido
+        self._detail_changed()
+        save_cfg(stack_mode=key)
+        if self.stack is not None:
+            self.stack.restart(key)
+
+    def _detail_changed(self):
+        save_cfg(stack_detail=bool(self.stack_detail.get()))
+        if self.stack is not None:
+            self.stack.enhance = bool(self.stack_detail.get())
+
+    def _best_changed(self):
+        save_cfg(stack_best=self._best())
+        if self.stack is not None:
+            self.stack.best = self._best()          # vale desde el proximo cuadro
+            self.message("Desde ahora usa las mejores: %s. Para aplicarlo a todo, De cero."
+                         % self.stack_best.get(), C_MUTED)
+
+    def toggle_stack(self):
+        if self.stack is not None:
+            self.stop_stack()
+            return
+        if self.cam is None:
+            self.message("Conecta la cámara para usar Live Stack.", C_WARN)
+            return
+        self.stack = stacker.Stacker(self._stack_key(), self._best(), bool(self.stack_detail.get()))
+        self.stack_btn.configure(text="Detener", bg=CAM.C_REC)
+        self.stack_new.configure(state="normal")
+        self.message("Live Stack en marcha. Al detener se guarda solo; Foto guarda lo que va.", C_MUTED)
+
+    def stop_stack(self):
+        st, self.stack = self.stack, None
+        if st is None:
+            return
+        last = st.stop()
+        for pack in st.done + ([last] if last is not None and last[1] >= self.STACK_SAVE_MIN else []):
+            self._save_stack(pack)
+        self.stack_btn.configure(text="Iniciar", bg=C_PANEL2)
+        self.stack_new.configure(state="disabled")
+        self.stack_lbl.configure(text="")
+
+    def _stack_info(self):
+        st = self.stack
+        if st is None:
+            return ""
+        if st.mount:
+            return "Live Stack: en pausa, la montura se mueve"
+        if not st.n:
+            return "Live Stack: esperando cuadros"
+        return "Live Stack: %d de %d · %s" % (st.n, st.total, fmt_secs(st.seconds))
+
+    def _hook(self, cam):
+        """Se engancha a cada conexion: cuenta los cuadros, alimenta el Live Stack y hace que la
+        vista (y el zoom) muestren el resultado."""
+        self._hooked = cam
+        live = cam.latest
+
+        def on_frame(f):                      # hilo de red
+            self._rx_t = time.monotonic()
+            self._rx_n += 1
+            st = self.stack
+            if st is not None:             # ¿se movio la montura mientras se tomaba este cuadro?
+                st.feed(f, self._rx_t - self._moved_t < f.exposure_us / 1e6 + 0.5)
+
+        def latest():
+            st = self.stack
+            return (st.result if st is not None else None) or live()
+        cam.on_frame(on_frame)
+        cam.latest = latest
+        self._rx_t = time.monotonic()
+
+    def _save_stack(self, pack):
+        """Guarda una pila: PNG como se ve (para mirar y compartir) y FITS con el promedio real
+        de 16 bits (para medir o procesar). Devuelve la ruta del FITS, o None."""
+        f, used, total, secs, mode = pack
+        try:
+            path = self._out_path("fits")
+            path = path.with_name(path.name.replace("asicam_", "livestack_", 1))
+            CAM.save_fits(str(path), f, {
+                "INSTRUME": (self.info or {}).get("camera", {}).get("name", ""), "NCOMBINE": used,
+                "NFRAMES": total, "BESTPCT": self._best(), "TOTALEXP": float(secs), "STACKMOD": mode})
+            if self.stack_detail.get():
+                view = stacker.detail(f.image) >> 8
+            else:
+                a = f.image.astype(np.float32)
+                lo, hi = np.percentile(a[::4, ::4], (0.5, 99.8))
+                view = np.clip((a - lo) * (255.0 / max(float(hi - lo), 1.0)), 0, 255)
+            path.with_suffix(".png").write_bytes(gray_png(view.astype(np.uint8)))
+        except OSError as e:
+            self.message("No pude guardar el Live Stack: %s" % e, C_ERR)
+            return None
+        self.message("Live Stack de %d imágenes guardado: %s (.png y .fits)" % (used, path.with_suffix("")), C_OK)
+        self._toast = ("Live Stack guardado", C_OK, time.monotonic() + 3)
+        self._save_prefs()
+        return path
+
+    def snapshot(self):
+        raw = self.stack.raw if self.stack is not None else None
+        if raw is not None:
+            return self._save_stack(raw)
+        path = super().snapshot()
+        if path is not None:
+            self._toast = ("Foto guardada", C_OK, time.monotonic() + 2)
+        return path
+
+    def open_folder(self):
+        d = Path(self.folder.get() or CAM.DEFAULT_FOLDER)
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(d))
+        except (OSError, AttributeError) as e:
+            self.message("No pude abrir la carpeta %s: %s" % (d, e), C_ERR)
+
+    def disconnect(self):
+        self.stop_stack()
+        super().disconnect()
+
+    def on_close(self):
+        self.stop_stack()
+        super().on_close()
+
+    # ------------------------------------------------- aviso de la toma en curso
+    def _expo_state(self):
+        """(texto, color, avance 0..1 o None) del cuadro que se esta tomando."""
+        now = time.monotonic()
+        text, color, until = self._toast
+        if now < until:
+            return text, color, None
+        f = self._shown
+        us = f.exposure_us if self.exp_auto.get() and f is not None else self.settings.get("exposure_us", 10000)
+        if us != self._exp_was:                # exposicion nueva: la toma empieza otra vez
+            self._exp_was, self._rx_t, self._rx_seen = us, now, self._rx_n
+        exp, t = us / 1e6, now - self._rx_t
+        if self._rx_n != self._rx_seen:
+            self._rx_seen, self._ready_t = self._rx_n, now + min(0.4, exp * 0.3)
+        if t > max(3.0, 2 * exp + 2):
+            st = self._server_status.get("state")
+            why = "la cámara no responde" if st == "error" else "la Raspberry lo reintenta sola"
+            return "Sin cuadros hace %d s: %s" % (t, why), C_WARN, None
+        if exp < self.EXPO_MIN_S:
+            return "", C_TEXT, None
+        if now < self._ready_t:
+            return "✓ Cuadro listo", C_OK, 1.0
+        if t < exp:
+            return "Tomando cuadro  %.1f / %s" % (t, fmt_exp(us)), C_TEXT, t / exp
+        return "Leyendo el cuadro…", C_TEXT, 1.0
+
+    def _expo_tick(self):
+        c, x = self.canvas, self._expo
+        try:
+            cam = self.cam
+            if cam is not self._hooked and cam is not None:
+                self._hook(cam)
+            text, color, part = self._expo_state() if cam is not None else ("", C_TEXT, None)
+            info = self._stack_info() if cam is not None else ""
+            st = self.stack
+            # la montura: por su propio canal (modo completo) y por el estado del servidor
+            server = (self._server_status.get("ptz") or {}).get("moving")
+            if server or (self.mount_moving is not None and self.mount_moving()):
+                self._moved_t = time.monotonic()
+            while st is not None and st.done:          # empezo de nuevo: lo anterior no se pierde
+                self._save_stack(st.done.pop(0))
+            if st is not None:
+                gone = [t for n, t in ((st.moved, "%d con movimiento" % st.moved),
+                                       (st.poor, "%d de menor calidad" % st.poor)) if n]
+                if gone:
+                    info_panel = info + "\nDescartadas: " + ", ".join(gone)
+                else:
+                    info_panel = info
+                note = st.note or ("no veo luces ni estrellas: se suman sin alinear"
+                                   if st.blind and st.mode == stacker.ALIGN else "")
+                self.stack_lbl.configure(text=info_panel + ("\n" + note if note else ""), fg=C_WARN if note else C_MUTED)
+            self.expo_text = "\n".join(s for s in (text, info) if s)
+            if not self.expo_text:
+                c.itemconfigure("expo", state="hidden")
+            else:
+                c.itemconfigure(x["text"], text=self.expo_text, fill=color, state="normal")
+                c.coords(x["text"], 0, 0)
+                bb = c.bbox(x["text"])
+                w, h = max(190, bb[2] - bb[0]) + 20, bb[3] - bb[1] + 14
+                x1, y1 = c.winfo_width() - 14, c.winfo_height() - 14
+                c.coords(x["text"], x1 - w + 10, y1 - h + 6)
+                c.coords(x["box"], x1 - w, y1 - h, x1, y1)
+                c.itemconfigure(x["box"], state="normal")
+                c.coords(x["bar"], x1 - w, y1 - 3, x1 - w + w * (part or 0), y1)
+                c.itemconfigure(x["bar"], state="normal" if part else "hidden", fill=color if part == 1.0 else C_ACC)
+                for k in ("box", "bar", "text"):
+                    c.tag_raise(x[k])
+        except tk.TclError:
+            return
+        self.root.after(self.EXPO_MS, self._expo_tick)
+
+    # ---------------------------------------------------------------- exposicion
+    def _wanted_exp(self):
+        return self._pending.get("exposure_us", self.settings.get("exposure_us", 10000))
+
+    def exp_step(self, step):
+        """Un paso mas o menos, pasando de un rango al otro si hace falta."""
+        if self.cam is None or self.exp_auto.get():
+            return
+        lo, hi = self._exp_limits()
+        us = self._wanted_exp()
+        steps = [v for v in EXP_STEPS if lo <= v <= hi and (v > us if step > 0 else v < us)]
+        if steps:
+            self._put_exp(steps[0] if step > 0 else steps[-1])
+
+    def _exp_wheel(self, e):
+        self.exp_step(1 if e.delta > 0 else -1)
+        return "break"
+
+    def _put_exp(self, us):
+        self._show_exposure(us)
+        if us != self._wanted_exp():
+            self.queue_set(exposure_us=us)
+
+    def _show_text(self, us):
+        self._exp_text = fmt_exp(us)
+        self.exp_var.set(self._exp_text)
+
+    def _show_exposure(self, us, move_range=True):
+        super()._show_exposure(us, move_range)
+        self._show_text(us)
+
+    def _exp_typed(self):
+        if self._updating or self.cam is None or self.exp_auto.get() or self.exp_var.get() == self._exp_text:
+            return                       # no se escribio nada: no redondear lo que hay
+        us = parse_exp(self.exp_var.get())
+        if us is None:
+            self._show_exposure(self._wanted_exp())
+            return
+        lo, hi = self._exp_limits()
+        self._put_exp(max(lo, min(hi, us)))
+
+    def _exp_slid(self, pos):
+        if self._updating or self.cam is None:
+            return
+        ranges = CAM.EXP_RANGES
+        _, lo, hi = next((x for x in ranges if x[0] == self.exp_range.get()), ranges[1])
+        raw = lo * (hi / lo) ** (float(pos) / 1000.0)
+        lo2, hi2 = self._exp_limits()
+        us = min((v for v in EXP_STEPS if max(lo, lo2) <= v <= min(hi, hi2)), key=lambda v: abs(math.log(v / raw)))
+        self._show_text(us)
+        if us != self._wanted_exp():
+            self.queue_set(exposure_us=us)
+
+    def _apply_auto_states(self):
+        super()._apply_auto_states()
+        self._sync_exp_btns()
+
+    def _sync_exp_btns(self):
+        for b in getattr(self, "exp_btns", ()):
+            b.configure(state="disabled" if self.exp_auto.get() else "normal")
+
+
+CAM.fmt_exp = fmt_exp            # la linea de datos sobre la imagen, igual de corta
+
 PARK_RE = re.compile(r" park=(\w+)")
 PARK_TEXT = {"no": ("Aparcar", "park"), "aparcando": ("Aparcando…", "park"),
              "aparcada": ("Encender", "power"), "encendiendo": ("Encendiendo…", "power")}
@@ -542,6 +953,20 @@ class PiPtz(PTZ.PtzGui):
                 self.log_line("encendida: mirando al horizonte", "info")
             self.park_state = st
         self._show_park()
+
+    # Al salir no se manda STOP: pararia lo que mueve otro usuario (el telefono, otro PC) y
+    # cancelaria un aparcado en curso. Al cerrarse la conexion, la Raspberry para lo que
+    # estaba moviendo este programa y nada mas.
+    def toggle_conn(self):
+        if self.link.connected:
+            self.disconnect("desconectado por el usuario")
+        else:
+            super().toggle_conn()
+
+    def _on_close(self):
+        self._pending_y = None
+        self.link.close()
+        self.root.destroy()
 
     def disconnect(self, reason):
         super().disconnect(reason)
@@ -712,6 +1137,9 @@ class ModeWindow:
         {"ptz": self._build_ptz, "cam": self._build_cam, "full": self._build_full}[mode](host)
         self._decorate(r)
         self._sync_icons()
+        self._cam_sync = {}          # pregunta en curso por los ajustes de la camara
+        if self.cam is not None:
+            r.after(self.CAM_SYNC_MS, self._sync_cam)
         # teclado: las flechas mueven la montura salvo mientras se escribe en un campo
         r.bind_all("<ButtonPress-1>", self._click_focus, "+")
         r.bind_all("<<ComboboxSelected>>", lambda e: self.root.after_idle(self.root.focus_set), "+")
@@ -774,6 +1202,41 @@ class ModeWindow:
         except tk.TclError:
             return
         self.root.after(400, self._sync_icons)
+
+    CAM_SYNC_MS = 2000
+
+    def _sync_cam(self):
+        """La camara es una para todos: si otro usuario (el telefono, otro PC) cambia la
+        exposicion o la ganancia, los controles de este programa lo muestran."""
+        g = self.cam
+        try:
+            cam, box = g.cam, self._cam_sync
+            if cam is not None and not box:
+                box = self._cam_sync = {"busy": True}
+                before = dict(g.settings)
+
+                def done(s):
+                    self._cam_sync = {}
+                    # no pisar lo que se esta escribiendo, arrastrando o por mandar
+                    busy = (g.cam is not cam or g._pending or g._send_job is not None
+                            or g.settings != before or self._editing())
+                    if not busy and s != before:
+                        g._applied(s)
+                g.worker.submit(cam.settings, done, lambda e: self._cam_sync.clear())
+        except tk.TclError:
+            return
+        self.root.after(self.CAM_SYNC_MS, self._sync_cam)
+
+    def _editing(self):
+        try:
+            w = self.root.focus_get()
+            x, y = self.root.winfo_pointerxy()
+            under = self.root.winfo_containing(x, y)
+        except (KeyError, tk.TclError):
+            return True                 # p. ej. una lista desplegada
+        inside = under is not None and str(under).startswith(str(self.cam.root))
+        return (isinstance(w, self.TYPING) and str(w).startswith(str(self.cam.root))) or (
+            inside and isinstance(under, (ttk.Scale, tk.Scale)))
 
     # ---------------------------------------------------------------- modos
     def _menu_button(self, bar, column):
@@ -848,7 +1311,7 @@ class ModeWindow:
         r.rowconfigure(0, weight=1)
         box = Embed(r, bg=C_BG)
         box.grid(row=0, column=0, sticky="nsew")
-        self.cam = CAM.AsiCamGui(box, host=host)
+        self.cam = PiCam(box, host=host)
         self._menu_button(box.top_bar(), column=7)
 
     def _build_full(self, host):
@@ -868,7 +1331,9 @@ class ModeWindow:
         self.ptz_box = Embed(self.paned, bg=C_BG)
         # la montura primero: asi quedan los estilos de la camara (deslizadores visibles)
         self.ptz = PiPtz(self.ptz_box, port=default_ptz_port(host))
-        self.cam = CAM.AsiCamGui(self.cam_box, host=host)
+        self.cam = PiCam(self.cam_box, host=host)
+        p = self.ptz
+        self.cam.mount_moving = lambda: p.link.connected and any(p.att[a] and p.cur[a] != p.tgt[a] for a in "XY")
         self.paned.add(self.cam_box, minsize=700, stretch="always")
         # la division se arrastra; de entrada, ancho suficiente para los dos diales
         self.paned.add(self.ptz_box, minsize=520, width=680, stretch="never")
@@ -979,7 +1444,7 @@ class ModeWindow:
         if self._connected_any():
             self.want = False
             if ptz.link.connected:
-                ptz.toggle_conn()         # manda STOP y se desconecta
+                ptz.toggle_conn()         # la Raspberry para lo que movia este programa
             if cam.cam is not None:
                 cam.disconnect()
             self.hint_lbl.configure(text="")
@@ -1416,8 +1881,8 @@ class ModeWindow:
                 self.root.attributes("-fullscreen", False)
             except tk.TclError:
                 pass
-        # cada interfaz se cierra a su manera: la montura manda STOP, la camara
-        # termina la grabacion y suelta la conexion
+        # cada interfaz se cierra a su manera: la montura suelta la conexion (la Raspberry
+        # para lo que movia este programa), la camara termina la grabacion
         cancel_afters(self.root)
         for gui, method in ((self.ptz, "_on_close"), (self.cam, "on_close")):
             if gui is not None:
@@ -1437,7 +1902,7 @@ class ModeWindow:
 # ----------------------------------------------------------------------------
 
 class SelfTest:
-    TIMEOUT_S = 240
+    TIMEOUT_S = 300
 
     def __init__(self, host):
         self.host = host
@@ -1568,6 +2033,131 @@ class SelfTest:
                    "Y=%d att=%s" % (p.cur["Y"], p.att))
         self.check("el botón vuelve a Aparcar", str(b.cget("text")) == "Aparcar")
 
+    def _exp_test(self, g):
+        """Exposicion: textos cortos, pasos redondos, unidades al escribir."""
+        us0 = g.settings["exposure_us"]
+        self.check("exposición: textos cortos", [fmt_exp(x) for x in (32, 1234322, 63931, 999999, 640000, 1500)]
+                   == ["32 µs", "1.23 s", "63.9 ms", "1 s", "640 ms", "1.5 ms"], fmt_exp(1234322))
+        self.check("exposición: se puede escribir con unidad", [parse_exp(x) for x in (
+            "20", "1,5 s", "250us", "1/50", "hola", "1/0")] == [20000, 1500000, 250, 20000, None, None])
+
+        def server(us):
+            return lambda: g.settings.get("exposure_us") == us and g.cam.settings()["exposure_us"] == us
+        g.exp_var.set("1234.322")
+        g._exp_typed()
+        ok = yield from self.wait(server(1234322), 5)
+        txt = g.exp_var.get()
+        g._exp_typed()                       # salir del campo sin tocarlo no cambia nada
+        yield from self.sleep(0.5)
+        self.check("exposición: 1234.322 ms se lee 1.23 s", ok and txt == "1.23 s" and server(1234322)(), txt)
+        g.exp_btns[1].invoke()
+        ok = yield from self.wait(server(1500000), 5)
+        self.check("exposición: + pasa al siguiente valor redondo", ok, g.exp_var.get())
+        for _ in range(3):
+            g.exp_btns[0].invoke()
+        ok = yield from self.wait(server(800000), 5)
+        self.check("exposición: − baja de a un paso y cambia de rango solo", ok and "ms" in g.exp_range.get(),
+                   "%s, rango %s" % (g.exp_var.get(), g.exp_range.get()))
+        g.exp_range.set(CAM.EXP_RANGES[1][0])
+        g._exp_range_changed()
+        seen = set()
+        for pos in range(0, 1001, 37):
+            g.exp_scale.set(pos)
+            seen.add(g._pending.get("exposure_us", g.settings["exposure_us"]))
+            yield
+        self.check("exposición: el deslizador solo da valores redondos", len(seen) > 12 and seen <= set(EXP_STEPS),
+                   "%d valores, %s" % (len(seen), g.exp_var.get()))
+        # aviso de la toma y Live Stack, con 1 s
+        g._put_exp(1000000)
+        yield from self.wait(server(1000000), 5)
+        said, parts = set(), []
+        for _ in range(60):
+            said.add(g.expo_text.split("  ")[0])
+            parts.append(g._expo_state()[2])
+            yield from self.sleep(0.05)
+        self.check("aviso: muestra el avance de la toma", "Tomando cuadro" in said and "✓ Cuadro listo" in said
+                   and len({round(x, 1) for x in parts if x}) >= 5, ", ".join(sorted(said)))
+        g._put_exp(20000)
+        yield from self.wait(server(20000), 5)
+        yield from self.sleep(1.0)
+        self.check("aviso: con exposición corta no molesta", g.expo_text == "", g.expo_text)
+        g.stack_mode.set(STACK_MODES[1][0])
+        g.stack_best.set("100 %")
+        folder, tmp = g.folder.get(), tempfile.TemporaryDirectory()
+        g.folder.set(tmp.name)                 # lo que se guarde en la prueba no va a la carpeta del usuario
+        g.stack_detail.set(False)
+        g.toggle_stack()
+        ok = yield from self.wait(lambda: g.stack.n >= 10 and g._shown is g.stack.result, 15)
+        noise = [float(x[100:400:3, 100:400:3].std()) for x in (g.stack.result.image / 256.0, g.cam._latest.image * 1.0)]
+        self.check("Live Stack: la vista muestra el resultado con menos ruido", ok and noise[0] < noise[1] / 2,
+                   "%s; ruido %.1f -> %.1f" % (g.expo_text, noise[1], noise[0]))
+        g.stack_detail.set(True)
+        g._detail_changed()
+        yield from self.sleep(0.8)
+        seen = g.stack.result.image
+        self.check("Live Stack: realzar cambia lo que se ve, no el promedio", seen.dtype == np.uint16
+                   and abs(float(seen.mean()) - 32768) < 9000 and g.stack.raw[0].image is not seen)
+        path = g.snapshot()
+        head = open(str(path), "rb").read(2880) if path else b""
+        png = path.with_suffix(".png").read_bytes() if path else b""
+        self.check("Live Stack: Foto guarda el resultado", path is not None and path.name.startswith("livestack_")
+                   and b"NCOMBINE" in head and png[:4] == b"\x89PNG" and len(png) > 10000
+                   and "guardado" in g._toast[0], path and path.name)
+        g.stack.restart()
+        ok = yield from self.wait(lambda: 0 < g.stack.n < 8, 3)
+        yield from self.wait(lambda: g.stack.n >= 4, 5)
+        n = len(list(Path(tmp.name).glob("livestack_*.png")))
+        g.toggle_stack()
+        yield from self.sleep(0.4)
+        saved = len(list(Path(tmp.name).glob("livestack_*.png")))
+        self.check("Live Stack: De cero y Detener guardan solos", n == 2 and saved == 3, "%d y %d archivos" % (n, saved))
+        g.folder.set(folder)
+        tmp.cleanup()
+        self.check("Live Stack: De cero y Detener", ok and g.stack is None and g._shown.image.dtype == CAM.np.uint8)
+        g._put_exp(us0)
+        yield from self.wait(server(us0), 5)
+        yield from self.wait(lambda: g.disp_fps() > 6, 12)     # olvidar los cuadros de 1,5 s
+
+    def _stack_motion_test(self, g, p):
+        """Live Stack con la montura: en pausa mientras se mueve. Solo con el simulador."""
+        g.stack_mode.set(STACK_MODES[2][0])
+        folder, tmp = g.folder.get(), tempfile.TemporaryDirectory()
+        g.folder.set(tmp.name)
+        g.toggle_stack()
+        yield from self.wait(lambda: g.stack.n >= 5, 10)
+        p.set_speed(25.0)
+        p.jog_start("X", 1, "mouse")
+        ok = yield from self.wait(lambda: g.stack.mount and g.stack.moved >= 5, 5)
+        n, txt = g.stack.n, g.expo_text
+        yield from self.sleep(0.5)
+        held = g.stack.n == n
+        p.jog_stop("X", "mouse")
+        p.set_speed(8.0)
+        back = yield from self.wait(lambda: g.stack.n >= n + 5, 8)
+        self.check("Live Stack: no usa cuadros con la montura en movimiento y sigue al parar",
+                   ok and held and back and "montura" in txt, "%d usadas, %d con movimiento" % (g.stack.n, g.stack.moved))
+        g.toggle_stack()
+        g.folder.set(folder)
+        tmp.cleanup()
+        p.center()
+        yield from self.wait(lambda: self._settled(p, "X"), 10)
+
+    def _shared_test(self, g, p):
+        """Otro usuario conectado a la vez (como el telefono): solo con el simulador."""
+        raw = socket.create_connection((self.host, PTZ_PORT), timeout=5)
+        yield from self.sleep(1.5)
+        self.check("otro usuario en la montura no desconecta este", p.link.connected and p.pong_ok)
+        raw.close()
+        gain0 = g.settings.get("gain") or 0
+        other = CAM.AsiCam(self.host)
+        new = 77 if gain0 != 77 else 78
+        other.set(gain=new)
+        ok = yield from self.wait(lambda: g.gain_var.get() == str(new), 8)
+        self.check("si otro cambia la ganancia, aquí se ve", ok, g.gain_var.get())
+        other.set(gain=gain0)
+        other.close()
+        yield from self.wait(lambda: g.gain_var.get() == str(gain0), 8)
+
     def _script(self):
         print("SELFTEST: servidor %s" % self.host, flush=True)
 
@@ -1623,6 +2213,8 @@ class SelfTest:
         ok = yield from self.wait(lambda: g.cam is not None and g._shown is not None, 15)
         self.check("cámara conectada y con video", ok, g.conn_lbl.cget("text"))
         yield from self.sleep(2)
+        if self.host in ("127.0.0.1", "localhost"):
+            yield from self._exp_test(g)
         self.check("vista fluida", g.disp_fps() > 4, "%.1f fps" % g.disp_fps())
         self.win.to_menu()
         yield
@@ -1646,6 +2238,10 @@ class SelfTest:
                    and w.header.winfo_ismapped())
         yield from self.sleep(0.5)
         yield from self._jog_by_key("flecha izquierda mueve X (ventana normal)", c, p, "Left", "X")
+
+        if self.host in ("127.0.0.1", "localhost"):
+            yield from self._shared_test(g, p)
+            yield from self._stack_motion_test(g, p)
 
         # doble clic -> pantalla completa
         cw, ch = c.winfo_width(), c.winfo_height()

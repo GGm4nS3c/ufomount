@@ -1,8 +1,8 @@
 # Continuar ufomount en otro equipo
 
 Punto de partida para usar o seguir desarrollando el proyecto sin contexto previo. Estado al
-**11 de diciembre de 2026** (programa del PC 0.5.0, servidor PTZ de la Pi v5.1, app Android
-0.2.0, beta 5).
+**16 de diciembre de 2026** (programa del PC 0.8.1, servidor asicam 0.3.1 con PTZ v5.2, app Android
+0.3.1). Publicado: beta 6 (programa 0.5.0, app 0.2.0).
 
 ## Qué es y dónde está cada parte
 
@@ -140,6 +140,8 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
 |---|---|
 | Servidor de la Pi: cámara, servos, servicio (hasta v5.0) | Probado con la montura real |
 | **Y sostenido, Aparcar / Encender (servidor v5.1, programa 0.5.0)** | Instalado en la Pi y probado con la montura el 11 de diciembre (respaldo `ptz.py.v50` y `asicam_server.py.v50`). Con el simulador: protocolo 56/56, autotest 39/39 |
+| **Varios usuarios a la vez (servidor v5.2, programa 0.6.0, app 0.3.0)** | Con el simulador: protocolo 61/61, varios usuarios 20/20, programa 55/55, app 41/41. Instalado en la Pi el 15 de diciembre (respaldo `*.v51`) y visto con dos espectadores. **Falta mover la montura con el PC y el teléfono a la vez** |
+| **Aviso de la toma y Live Stack (programa 0.8.1)** | Escenas sintéticas 24/24, autotest 55/55; probado con 40 y 60 cuadros reales de 1,5 s de un cerro con torres, de noche. **Falta un cielo estrellado real** |
 | Programa UFOMOUNT, tres modos y Buscar en otras redes | Probado con la montura real y con el simulador |
 | Pantalla completa con panel chico, íconos y zoom del centro (0.3.0 y 0.4.0) | Solo con el simulador (autotest 33/33). **Falta la cámara real** |
 | App Android: enfoque (0.1.0) | Probada por WiFi en un teléfono real (14 fps completa, 37 fps enfoque) |
@@ -163,12 +165,13 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
 
 ### La cruz de la app Android
 
-- Va por el canal de control de la cámara (5300, comando `ptz`), no por el 5000: el 5000 acepta un
-  solo cliente y el PC perdería la montura.
+- Va por el canal de control de la cámara (5300, comando `ptz`). Desde v5.2 cada conexión es un
+  usuario aparte (y el 5000 acepta hasta 8).
 - Mientras se aprieta manda `PING` cada 300 ms y fija `WDT 1000`: si se corta la WiFi, la Pi para
   sola en 1 s. Código: `android/foco/src/com/ufomount/foco/core/Mount.java` y `Jogger.java`.
-- La velocidad (`RATEX`/`RATEY`) es una sola en la Pi: al mover desde el teléfono, el PC queda con
-  esa velocidad hasta que cambie la suya.
+- La velocidad, los límites y el watchdog son de cada usuario (`Ptz.own` en `asicam/pi/ptz.py`).
+- La vista del teléfono la prepara la Pi (`apply_view` en `asicam_server.py`); la app ya no cambia
+  el modo de la cámara.
 
 ### Mando de PS4
 
@@ -186,16 +189,19 @@ ssh -t astroberry@astroberry.local "sudo systemctl restart asicam"
 
 1. Medir con el vatímetro cuánto gasta el equipo con Y sosteniendo quieto (antes: 5,6 W con los
    servos sueltos). Al reiniciar el servicio de la Pi los servos se sueltan: hacerlo aparcada.
-2. App Android: falta el botón Aparcar / Encender. Hoy, si está aparcada, la cruz la saca del
-   aparcado al moverla (sin salto: la Pi sabe que está en +90°).
+2. Probar el PC y el teléfono conectados a la vez (video de
+   los dos, la cruz, Aparcar desde el teléfono).
 3. Probar la conexión directa con la montura.
-4. Probar la app Android 0.2.0 en el teléfono: la cruz con la montura real y la pantalla completa
+4. Probar la app Android 0.3.0 en el teléfono: la cruz con la montura real y la pantalla completa
    al girar. Enfocar una escena con luz, y buscar desde el teléfono con la Pi en otra red.
 5. Probar con la cámara real el panel de pantalla completa y el zoom del centro.
 6. Idea: que el programa ignore un mando cuyas palancas no estén al centro al conectarlo (por
    mandos como el de PS4 de arriba). `scripts/ptz_gui.py` no se modifica: iría en `app/`.
-7. Fase 4: con el SDK 1.39 las exposiciones de **110 ms o más no entregan cuadros** (con el 1.26
-   sí); falta además una prueba larga de estabilidad.
+7. Exposiciones largas: con el SDK 1.39, fijar el ancho de banda **después** de la exposición (aunque
+   sea el mismo valor) deja a la ASI220 sin entregar cuadros de ~110 ms o más; era lo que pasaba. El
+   servidor 0.3.1 pone la exposición al final, manda solo lo que cambia y reinicia el video si cambia
+   el ancho de banda. Comprobado con la cámara (0,3 a 2,5 s) e instalado en la
+   Pi el 16 de diciembre (respaldo `asicam_server.py.v030`). Falta una prueba larga de estabilidad.
 8. La Pi puede contestar la búsqueda UDP desde su otra IP y el firewall de Windows descarta esa
    respuesta; por eso la conexión automática prueba TCP 5300. Falta que conteste desde la misma IP.
 9. Enfoque motorizado (idea): 28BYJ-48 con ULN2003 y correa GT2. Falta saber qué lente es y cuánto

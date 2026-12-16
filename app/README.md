@@ -12,7 +12,13 @@ Al abrir aparece un menú con tres modos (teclas 1, 2, 3):
 | **Cámara** | Solo la cámara: vista en vivo, histograma, exposición, ganancia, formato, foto FITS/PGM y video `.ser`. |
 | **Montura completa** | Cámara y montura en una ventana. Una sola barra: **Buscar** encuentra la Raspberry y conecta; **Conectar** / **Desconectar** manejan las dos. La montura funciona aunque la Pi no tenga la cámara enchufada; la cámara se reintenta sola cada 8 s. La división entre los paneles se arrastra. |
 
-El botón **◂ Menú** vuelve al menú en cualquier modo; al salir de un modo la montura recibe STOP.
+El botón **◂ Menú** vuelve al menú en cualquier modo; al salir se para lo que
+estaba moviendo este programa, no lo que mueve otro usuario ni un aparcado en curso.
+
+**Varios a la vez:** el teléfono y otros PC pueden estar conectados al mismo tiempo (servidor v5.2
+en la Raspberry). Cada uno tiene su velocidad y sus límites del tilt; **STOP** de cualquiera para
+todo. La exposición y la ganancia son las mismas para todos: si otro las cambia, los controles de
+este programa se actualizan solos a los 2 segundos.
 
 **Buscar** recorre la red local y también las redes donde ya se usó la Pi. Si la Pi está en
 otra red (por ejemplo detrás de un router, en `192.168.201.x`), escribir una IP de esa red
@@ -66,6 +72,62 @@ Arduino de respaldo el botón queda gris: su firmware no sabe aparcar.
 Teclado: las **flechas** mueven la montura y **Espacio** la detiene, salvo mientras se escribe
 en un campo (exposición, puerto…). Un clic en cualquier otra parte devuelve las flechas a la
 montura.
+
+## Exposición
+
+El campo muestra el valor corto y con su unidad (`250 µs`, `63.9 ms`, `1.23 s`). Los botones
+**−** y **+**, la rueda del ratón y el deslizador van por valores redondos (1, 1.2, 1.5, 2, 2.5,
+3, 4, 5, 6, 8… por cada década: cada paso es cerca de un 25 % más de luz), y − / + pasan solos de
+un rango al otro. Para un valor exacto, escribirlo y pulsar Enter: `20` (ms), `1.5 s`, `250us` o
+`1/50`.
+
+### Aviso de la toma en curso
+
+Con exposiciones de 0,4 s o más, un recuadro abajo a la derecha de la imagen muestra el avance:
+*Tomando cuadro 1.2 / 2 s*, *Leyendo el cuadro…* y *✓ Cuadro listo*. El avance se calcula en el PC
+desde la llegada del cuadro anterior. Si dejan de llegar, dice hace cuánto. También avisa al guardar una foto.
+
+## Live Stack
+
+Suma las imágenes a medida que llegan, para ver objetos tenues con menos ruido (con 25 cuadros
+reales de 2 s en RAW8 bajó a la mitad; el máximo teórico es 5 veces). **Iniciar** empieza,
+**De cero** reinicia y **Detener** termina. **El resultado se guarda solo** al detener, al salir
+o si empieza de nuevo (desde 3 y 10 imágenes); **Foto** guarda lo que va sin detener.
+
+| Modo | Qué hace |
+|---|---|
+| **Estrellas (alinea)** | Promedio, corriendo cada imagen para que las estrellas calcen: la montura no las sigue. Corrige el desplazamiento, no el giro del cielo: en tomas de muchos minutos los bordes pierden nitidez. Necesita luces en al menos 3 zonas de la imagen |
+| **Paisaje (quieto)** | Promedio sin mover nada: torres, cerros, edificios. Con la montura quieta vibra menos de 2 píxeles, no hace falta alinear |
+| **Trazas (máximo)** | Queda lo más brillante que pasó por cada punto: satélites, meteoros, aviones u objetos que cruzan |
+
+**Solo usa las imágenes buenas:**
+
+1. **Montura en movimiento:** no entran (en ningún modo), la mueva quien la mueva; el aviso dice *en pausa*.
+2. **Movidas o borrosas:** se descartan siempre las que tienen menos del 60 % de la nitidez
+   habitual y las que no calzan con las anteriores. Con 5 seguidas, empieza de nuevo: la cámara
+   apunta a otro lado.
+3. **Usar las mejores … %:** de las que quedan, solo ese porcentaje (80 % de entrada, se recuerda).
+   Menos porcentaje = más nítido, pero más ruido y más espera. Se compara con las últimas 100. Las
+   primeras 8 se guardan para elegir la mejor como referencia. No se aplica a *Trazas*.
+
+La nitidez se mide por lo concentrada que está la luz de las estrellas o luces; sin luces en al menos
+3 zonas no hay con qué comparar: entran todas y solo se descartan los movimientos grandes. Un objeto que cruza no hace descartar la imagen. El
+panel dice cuántas usó y por qué dejó fuera el resto. Si cambia la exposición o la ganancia,
+empieza de nuevo solo.
+
+**Realzar detalle tenue** saca los cambios amplios de luz y le da a cada zona un contraste parecido:
+unas ramas oscuras o un resplandor dejan de aplastar el resto, y aparecen torres o crestas que en
+un cuadro no se ven. Se marca sola en *Paisaje*; en el cielo aumenta el ruido. Cambia los brillos:
+sirve para mirar, no para medir, y también resalta reflejos y suciedad del lente.
+
+Se guardan dos archivos `livestack_…` en la carpeta de *Captura* (**Ver carpeta** la abre): el
+`.png`, como se ve, y el `.fits`, el promedio real de 16 bits sin realzar (`NCOMBINE`, `NFRAMES`,
+`BESTPCT`, `TOTALEXP`). Los videos graban los cuadros normales. Para ver lo más tenue, poner *Estirar* en
+**Automático**. Se hace en el PC (`app/stacker.py`, unos 50 ms por cuadro); si no alcanza, salta cuadros.
+
+```bash
+python app/test_stacker.py
+```
 
 ## Pantalla completa (modo Montura completa)
 
@@ -148,8 +210,8 @@ hay puertos COM.
 python app/ufomount.py --simulate --selftest
 ```
 
-Recorre el menú y los tres modos como un usuario (39 pruebas): conexión, iconos, foco del teclado,
-flechas, aparcar y encender (solo con el simulador), doble clic a pantalla completa, video y panel en pantalla completa (diales, red, FPS,
+Recorre el menú y los tres modos como un usuario (55 pruebas): conexión, iconos, foco del teclado,
+flechas, exposición, aviso de la toma, Live Stack, aparcar y encender y otro usuario a la vez (solo con el simulador), doble clic a pantalla completa, video y panel en pantalla completa (diales, red, FPS,
 exposición, ganancia, velocidad y cuánto tapa), zoom del centro (lupa, tamaño, aumento, tecla Z),
 velocidad, Esc. Sin
 `--simulate` se prueba contra la Pi real: **mueve los servos** un poco y los deja centrados.
