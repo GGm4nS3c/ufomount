@@ -37,6 +37,7 @@ asicam/
   tools/check_server.py   verificación del servidor (protocolo crudo)
   tools/test_client.py    pruebas de la librería del PC
   tools/check_ptz.py      pruebas del control PTZ
+  tools/check_multi.py    pruebas de varios usuarios a la vez (solo simulador)
 ```
 
 El servidor solo usa la biblioteca estándar de Python (3.7 o más nuevo) y el SDK de ZWO
@@ -171,9 +172,24 @@ servidor, `--ptz-port` cambia el puerto (5000), `--ptz-simulate` usa servos simu
 cámara real. Al cerrar el servidor, los servos quedan sueltos.
 
 Diferencias con el Arduino: no hay canal USB (solo red), la Pi tarda unos 30 s en arrancar, la
-búsqueda contesta `UFOMOUNT PTZ v5.1 ... raspberry`, **el eje Y no se suelta solo** y se puede
+búsqueda contesta `UFOMOUNT PTZ v5.2 ... raspberry`, **el eje Y no se suelta solo** y se puede
 **aparcar** (abajo). El resto (comandos, respuestas, movimiento suave, límites, auto-detach de X,
-watchdog, una conexión a la vez) es igual. Ver el protocolo en `asicam/pi/ptz.py`.
+watchdog) es igual. Ver el protocolo en `asicam/pi/ptz.py`.
+
+### Varios usuarios a la vez
+
+El PC y el teléfono (o varios PC) pueden estar conectados al mismo tiempo, hasta 8 por el 5000:
+
+- **Montura:** cada conexión (al 5000 o al canal de control) tiene **su velocidad, sus límites y
+  su watchdog**; STATUS le muestra los suyos, y quien no los fijó usa los últimos que fijó alguien.
+  Cada eje obedece a la última orden. Si se va o se queda callado quien lo movía, se para ese eje
+  y no lo que mueve otro. Conectarse o mandar límites no mueve lo que puso otro usuario.
+- **`STOP` de cualquiera para todo**, también un aparcado en curso. `SX` / `SY` (soltar la flecha)
+  solo paran lo que movía ese usuario.
+- **Cámara:** exposición, ganancia y formato son **una sola configuración para todos**: si uno los
+  cambia, los demás lo ven. El tamaño de la imagen no: cada uno puede pedir su vista (ver *Datos*).
+- **Video:** cada usuario en cuadro completo son unos 230 Mbit/s por la red de la Pi. La vista
+  reducida del teléfono, la cuarta parte. Si alguien tiene la red lenta, pierde cuadros solo él.
 
 ### Eje Y sostenido y aparcado
 
@@ -346,8 +362,8 @@ lo básico; `--stress` además fuerza pérdidas de cuadros para probar la recupe
 automática. `test_client.py` acepta `--restart-cmd "programa args"` para probar la reconexión
 contra la Pi. Todas las pruebas dejan los ajustes del servidor como estaban.
 
-Control PTZ (56 pruebas: búsqueda, validación igual al firmware, movimiento suave, límites,
-STOP, watchdog, auto-detach de X con Y sostenido, reemplazo de conexión, canal JSON, aparcar
+Control PTZ (61 pruebas: búsqueda, validación igual al firmware, movimiento suave, límites,
+STOP, watchdog, auto-detach de X con Y sostenido, varios clientes, canal JSON, aparcar
 y encender):
 
 ```bash
@@ -359,6 +375,12 @@ Contra la Pi **mueve los servos** (poco y despacio alrededor del centro, y aparc
 
 ```bash
 python asicam/tools/check_ptz.py 192.168.200.159
+```
+
+Varios usuarios a la vez, PC y teléfono (20 pruebas; levanta su propio simulador):
+
+```bash
+python asicam/tools/check_multi.py
 ```
 
 ## Protocolo
@@ -433,7 +455,20 @@ aproximadamente). Los de geometría (formato, bin, tamaño, posición) reinician
 
 ### Datos (TCP 5301)
 
-El cliente se conecta y solo lee; no manda nada. Cada cuadro es una cabecera de 48 bytes
+El cliente se conecta y lee. Si no manda nada recibe el cuadro completo; si `hello` trae
+`"views": true`, puede pedir **su propia vista** con una línea JSON por esta misma conexión, al
+conectar o en cualquier momento, sin cambiarle la cámara a los demás:
+
+| Línea | Recibe |
+|---|---|
+| `{"view": {"max_width": 960, "raw8": true}}` | la imagen reducida (promedio) hasta ese ancho, en 8 bits |
+| `{"view": {"width": 640, "height": 480}}` | el recorte del centro a resolución real |
+| `{"view": null}` | el cuadro completo |
+
+Si todos los conectados piden el mismo recorte, la Pi lee solo esa parte del sensor (37 fps en
+vez de 14) y vuelve sola al cuadro completo cuando entra alguien que lo necesita.
+
+Cada cuadro es una cabecera de 48 bytes
 (little-endian, `struct` de Python `"<4sHHIdIHHHBBIHHh2xI"`) seguida de los píxeles:
 
 | Campo | Tipo | Contenido |
@@ -486,5 +521,6 @@ Moviendo los servos de ida y vuelta mientras transmite 1080p RAW8 (15 s quietos 
 movimiento, con la GUI consultando STATUS cada 0,2 s): 14,0 fps en ambos casos, sin huecos,
 sin descartes del SDK y sin subtensión en la Pi.
 
-Pendiente (fase 4): con el SDK 1.39 las exposiciones de 110 ms o más no entregan cuadros; con
-el 1.26 del sistema sí.
+Exposiciones de 110 ms o más con el SDK 1.39: la exposición tiene que ser el último control que se
+fija. Si después se fija el ancho de banda (aunque sea el mismo valor), la cámara deja de entregar
+cuadros hasta reiniciar el video. El servidor lo hace así desde la versión 0.3.1.

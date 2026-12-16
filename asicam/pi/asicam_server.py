@@ -44,7 +44,12 @@ import time
 import ptz as P
 import zwo_sdk as Z
 
-VERSION = "0.2.0"
+try:                     # solo para las vistas (video reducido o recortado por cliente)
+    import numpy as np
+except ImportError:
+    np = None
+
+VERSION = "0.3.1"
 CTRL_PORT = 5300
 DATA_PORT = 5301
 DISCOVERY_MSG = b"ASICAM?"
@@ -248,16 +253,79 @@ def compute_geometry(s, info):
     return w, h, b, t, x, y
 
 
-class FrameClient:
-    """Un cliente de datos: cola propia y un hilo que le envia los cuadros."""
+def parse_view(line):
+    """Vista que pide un cliente de datos: {"view": {...}} o {"view": null} (cuadro completo).
 
-    def __init__(self, sock, addr, on_close):
+    max_width: reduce a la mitad, al tercio... (promediando) hasta que quepa en ese ancho
+    width, height: recorte del centro a resolucion real (no se combina con max_width)
+    raw8: true = 8 bits aunque la camara este en RAW16
+    Devuelve el diccionario, o None si es el cuadro completo o no se entiende.
+    """
+    try:
+        v = json.loads(line.decode("utf-8"))["view"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if np is None or not isinstance(v, dict):
+        return None
+    out = {}
+    for k in ("max_width", "width", "height"):
+        n = v.get(k)
+        if isinstance(n, int) and not isinstance(n, bool) and 16 <= n <= 20000:
+            out[k] = n
+    if ("width" in out) != ("height" in out):
+        out.pop("width", None)
+        out.pop("height", None)
+    if v.get("raw8") is True:
+        out["raw8"] = True
+    return out or None
+
+
+def apply_view(header, payload, view):
+    """El mismo cuadro como lo pidio el cliente: (cabecera, bytes)."""
+    h = list(FRAME_HDR.unpack(header))
+    w, ht, raw16 = h[7], h[8], h[10] == Z.IMG_RAW16
+    img = np.frombuffer(payload, dtype="<u2" if raw16 else "u1").reshape(ht, w)
+    if "width" in view:
+        cw, ch = min(view["width"], w), min(view["height"], ht)
+        x, y = (w - cw) // 2, (ht - ch) // 2
+        img = img[y:y + ch, x:x + cw]
+    elif "max_width" in view and w > view["max_width"]:
+        k = min(-(-w // view["max_width"]), ht, 16)
+        nh, nw = ht // k, w // k
+        acc = np.zeros((nh, nw), dtype=np.uint32 if raw16 else np.uint16)
+        for dy in range(k):
+            for dx in range(k):
+                acc += img[dy:nh * k:k, dx:nw * k:k]
+        img = (acc // (k * k)).astype(img.dtype)
+        h[9] *= k
+    if raw16 and view.get("raw8"):
+        img = (img >> 8).astype(np.uint8)
+        h[10] = Z.IMG_RAW8
+    data = img.tobytes()
+    h[7], h[8], h[15] = img.shape[1], img.shape[0], len(data)
+    return FRAME_HDR.pack(*h), data
+
+
+class FrameClient:
+    """Un cliente de datos: cola propia y un hilo que le envia los cuadros.
+
+    Puede mandar lineas {"view": {...}} por esta misma conexion para recibir una vista
+    propia (parse_view) sin cambiarle la camara a los demas. Se suma al reparto despues de
+    esperar un momento la primera, asi no recibe antes cuadros completos.
+    """
+
+    VIEW_WAIT_S = 0.3
+
+    def __init__(self, sock, addr, on_ready, on_close):
         self.sock = sock
         self.addr = addr
         self.q = queue.Queue(maxsize=3)
         self.sent = 0
         self.dropped = 0
         self.alive = True
+        self.view = None
+        self._rx = b""
+        self._on_ready = on_ready
         self._on_close = on_close
         self.thread = threading.Thread(target=self._run, name="datos-%s" % addr[0], daemon=True)
         self.thread.start()
@@ -270,28 +338,45 @@ class FrameClient:
         except queue.Full:
             self.dropped += 1
 
-    def _peer_closed(self):
-        """El cliente no manda nada por este canal: si hay algo para leer, es que cerro."""
+    def _poll(self, wait=0.0):
+        """Lee lo que haya mandado el cliente (vistas). False si cerro la conexion."""
         try:
-            r, _, _ = select.select([self.sock], [], [], 0)
-            return bool(r) and self.sock.recv(1, socket.MSG_PEEK) == b""
+            while select.select([self.sock], [], [], wait)[0]:
+                data = self.sock.recv(1024)
+                if not data:
+                    return False
+                wait = 0.0
+                self._rx += data
+                while b"\n" in self._rx:
+                    line, self._rx = self._rx.split(b"\n", 1)
+                    self.view = parse_view(line)
+                    log.info("cliente de datos %s: vista %s", self.addr[0], self.view or "completa")
+                self._rx = self._rx[-1024:]
         except (OSError, ValueError):
-            return True
+            return False
+        return True
 
     def _run(self):
         try:
+            if not self._poll(self.VIEW_WAIT_S):
+                return
+            self._on_ready(self)
             while self.alive:
                 try:
                     item = self.q.get(timeout=1.0)
                 except queue.Empty:
-                    if self._peer_closed():
-                        log.info("cliente de datos %s cerro la conexion", self.addr[0])
-                        break
-                    continue
+                    item = False
                 if item is None:
                     break
-                self.sock.sendall(item[0])
-                self.sock.sendall(item[1])
+                if not self._poll():
+                    log.info("cliente de datos %s cerro la conexion", self.addr[0])
+                    break
+                if not item:
+                    continue
+                view = self.view
+                header, payload = apply_view(item[0], item[1], view) if view else item
+                self.sock.sendall(header)
+                self.sock.sendall(payload)
                 self.sent += 1
         except OSError as e:
             log.info("cliente de datos %s se fue (%s)", self.addr[0], e)
@@ -359,6 +444,24 @@ class Capturer(threading.Thread):
         with self.clients_lock:
             return sum(1 for c in self.clients if c.alive)
 
+    def _common_crop(self):
+        """(ancho, alto) si todos los clientes miran el mismo recorte del centro; si no, None."""
+        with self.clients_lock:
+            views = [c.view for c in self.clients if c.alive]
+        crops = {(v["width"], v["height"]) if v and "width" in v else None for v in views}
+        return crops.pop() if len(crops) == 1 else None
+
+    def _plan(self, s):
+        """Geometria con que se captura. Si todos miran solo el centro se lee nada mas que esa
+        parte del sensor (mucho mas rapido); los ajustes no cambian y al llegar alguien que
+        quiere todo se vuelve solo al cuadro completo."""
+        crop = self._common_crop()
+        if crop is None:
+            return s
+        w, h, _b, _t, x, y = compute_geometry(s, self.cam.info)
+        cw, ch = max(8, min(crop[0], w) // 8 * 8), max(2, min(crop[1], h) // 2 * 2)
+        return dict(s, width=cw, height=ch, start_x=x + (w - cw) // 2, start_y=y + (h - ch) // 2)
+
     # ---- estado para el canal de control ----
     def status(self):
         with self.lock:
@@ -366,7 +469,8 @@ class Capturer(threading.Thread):
             times = [t for t in self._fps_times if now - t <= 3.0]
             fps = (len(times) - 1) / (times[-1] - times[0]) if len(times) > 1 and times[-1] > times[0] else 0.0
             with self.clients_lock:
-                cl = [{"addr": c.addr[0], "sent": c.sent, "dropped": c.dropped} for c in self.clients]
+                cl = [{"addr": c.addr[0], "sent": c.sent, "dropped": c.dropped, "view": c.view}
+                      for c in self.clients]
             return {
                 "state": self.state,
                 "camera": self.camera_info["name"] if self.camera_info else None,
@@ -429,9 +533,21 @@ class Capturer(threading.Thread):
             self.cam = None
             log.info("camara liberada")
 
-    def _apply_controls(self, s):
+    def _apply_controls(self, s, old=None):
+        """Manda los ajustes a la camara; con `old`, solo los que cambiaron.
+
+        La exposicion va siempre al final: en la ASI220 con el SDK 1.39, fijar el ancho de banda
+        (aunque sea el mismo valor) despues de una exposicion larga la deja sin entregar cuadros.
+        """
         cam = self.cam
-        for key, (ctl, auto_key) in CONTROL_KEYS.items():
+        keys = sorted(CONTROL_KEYS, key=lambda k: k == "exposure_us")
+        if old is not None:
+            def same(k):
+                auto_key = CONTROL_KEYS[k][1]
+                return s.get(k) == old.get(k) and (not auto_key or s.get(auto_key) == old.get(auto_key))
+            keys = [k for k in keys if not same(k)]
+        for key in keys:
+            ctl, auto_key = CONTROL_KEYS[key]
             if not cam.has(ctl) or not cam.controls[ctl]["writable"]:
                 continue
             v = s.get(key)
@@ -525,7 +641,8 @@ class Capturer(threading.Thread):
             self.cam.stop_video()
         except Z.ASIError:
             pass
-        roi, buf = self._apply_geometry(s)
+        crop = self._common_crop()
+        roi, buf = self._apply_geometry(self._plan(s))
         self._apply_controls(s)
         self.cam.start_video()
         self._set_state("capturando", "")
@@ -536,15 +653,19 @@ class Capturer(threading.Thread):
             if self.client_count() == 0:
                 return
             s2, sver2, gver2 = self.settings.snapshot()
-            if gver2 != gver:
+            crop2 = self._common_crop()
+            # el ancho de banda tampoco se puede cambiar en marcha con exposiciones largas
+            usb = any(s2.get(k) != s.get(k) for k in ("bandwidth", "auto_bandwidth", "high_speed"))
+            if gver2 != gver or crop2 != crop or usb:
+                crop = crop2
                 self.cam.stop_video()
-                roi, buf = self._apply_geometry(s2)
+                roi, buf = self._apply_geometry(self._plan(s2))
                 self._apply_controls(s2)
                 self.cam.start_video()
                 last_dropped = self.cam.dropped_frames()
                 fails = 0
             elif sver2 != sver:
-                self._apply_controls(s2)
+                self._apply_controls(s2, s)
             s, sver, gver = s2, sver2, gver2
             exp_ms = (s.get("auto_max_exp_ms") or 1000) if s.get("auto_exposure") else s["exposure_us"] / 1000.0
             wait_ms = int(exp_ms * 2 + 500)
@@ -606,6 +727,9 @@ class ControlHandler(socketserver.StreamRequestHandler):
     def handle(self):
         srv = self.server.app
         peer = self.client_address[0]
+        # cada conexion es un usuario aparte para la montura (velocidad, limites, watchdog)
+        src = "json%s:%d" % self.client_address[:2]
+        P.set_keepalive(self.connection)
         log.info("cliente de control %s conectado", peer)
         try:
             while True:
@@ -620,7 +744,7 @@ class ControlHandler(socketserver.StreamRequestHandler):
                     req = json.loads(line.decode("utf-8"))
                     if not isinstance(req, dict):
                         raise ValueError("se esperaba un objeto JSON")
-                    resp = srv.handle_command(req)
+                    resp = srv.handle_command(req, src)
                 except (ValueError, SettingsError) as e:
                     resp = {"ok": False, "error": str(e)}
                 except Z.ASIError as e:
@@ -631,6 +755,8 @@ class ControlHandler(socketserver.StreamRequestHandler):
                 self.wfile.flush()
         except OSError:
             pass
+        if srv.ptz:
+            srv.ptz.ptz.channel_lost(src)      # si movia la montura, se para
         log.info("cliente de control %s desconectado", peer)
 
 
@@ -679,7 +805,7 @@ class App:
             log.info("PTZ con servos SIMULADOS")
 
     # comandos JSON
-    def handle_command(self, req):
+    def handle_command(self, req, src="json"):
         cmd = req.get("cmd")
         cap = self.capturer
         if cmd == "hello":
@@ -688,6 +814,7 @@ class App:
                     "ports": {"control": self.args.ctrl_port, "data": self.args.data_port},
                     "frame_header": {"size": FRAME_HDR.size, "version": FRAME_VERSION,
                                      "format": str(FRAME_HDR.format)},
+                    "views": np is not None,
                     "ptz": {"version": P.VERSION, "port": self.args.ptz_port} if self.ptz else None}
         if cmd == "info":
             if cap.camera_info is None:
@@ -714,7 +841,7 @@ class App:
             st["ok"] = True
             st["sdk"] = self.sdk.version
             st["version"] = VERSION
-            st["ptz"] = self.ptz.ptz.state() if self.ptz else None
+            st["ptz"] = dict(self.ptz.ptz.state(), clients=self.ptz.client_count()) if self.ptz else None
             return st
         if cmd == "ptz":
             # misma linea de comando que por el puerto PTZ; canal propio para el watchdog
@@ -723,8 +850,8 @@ class App:
             line = req.get("line")
             if not isinstance(line, str) or not line.strip() or len(line) > P.LINE_MAX:
                 raise ValueError("ptz: falta 'line' (texto de hasta %d caracteres)" % P.LINE_MAX)
-            self.ptz.ptz.touch("json")
-            replies = self.ptz.ptz.handle(line.strip(), "json")
+            self.ptz.ptz.touch(src)
+            replies = self.ptz.ptz.handle(line.strip(), src)
             return {"ok": not replies[0].startswith("ERR"), "replies": replies}
         raise ValueError("comando desconocido: %r (hello, info, get, set, status, ptz)" % cmd)
 
@@ -744,8 +871,7 @@ class App:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             sock.settimeout(15)
             log.info("cliente de datos %s conectado", addr[0])
-            client = FrameClient(sock, addr, self.capturer.remove_client)
-            self.capturer.add_client(client)
+            FrameClient(sock, addr, self.capturer.add_client, self.capturer.remove_client)
         srv.close()
         with self.capturer.clients_lock:
             clients = list(self.capturer.clients)

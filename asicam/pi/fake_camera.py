@@ -45,6 +45,7 @@ class FakeCamera:
     def __init__(self, sdk):
         self.sdk = sdk
         self.closed = False
+        self.mute = False
         self.info = {"name": "Simulador ASI220MM Mini", "max_width": W, "max_height": H, "color": False,
                      "bayer": 0, "bins": [1, 2], "formats": ["RAW8", "RAW16"], "pixel_um": 4.0,
                      "bit_depth": 12, "usb3_host": False, "usb3_camera": False, "e_per_adu": 1.0}
@@ -85,6 +86,10 @@ class FakeCamera:
         if ctl not in self.controls:
             raise Z.ASIError("ajustar control", 3)
         c = self.controls[ctl]
+        if ctl == Z.EXPOSURE and not self.video:
+            self.mute = False
+        elif ctl == Z.BANDWIDTH and self.values[Z.EXPOSURE][0] >= 110000:
+            self.mute = True      # como la real con el SDK 1.39: no entrega hasta reiniciar y fijar la exposicion
         self.values[ctl] = [max(c["min"], min(c["max"], int(value))), bool(auto and c["auto"])]
 
     def get_control(self, ctl):
@@ -142,7 +147,7 @@ class FakeCamera:
         bw = self.values[Z.BANDWIDTH][0]
         if not self.stuck and bw >= 80 and random.random() < 0.05 * (bw - 75) / 5:
             self.stuck = True
-        if self.stuck:  # como la camara real: sin cuadros hasta reiniciar el video
+        if self.mute or self.stuck:  # como la camara real: sin cuadros hasta reiniciar el video
             self.dropped += 1
             time.sleep(timeout)
             return Z.ERR_TIMEOUT

@@ -71,7 +71,12 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
     private float dp;
 
     private volatile AsiCamLink link;          // se asigna en el hilo de la interfaz
-    private Map<String, Object> original;      // ajustes de la camara antes de conectar
+    private Map<String, Object> original;      // ajustes de la camara antes de conectar (Pi sin vistas)
+    private volatile boolean views;            // la Pi prepara una vista propia para cada usuario
+    // lo que cambio este telefono: valor anterior y valor puesto (solo el hilo ctrl)
+    private Map<String, Object> before = new LinkedHashMap<>();
+    private Map<String, Object> mine = new LinkedHashMap<>();
+    private long touchedAt;                    // ultimo cambio hecho aca (para no pisarlo)
     private boolean visible;
     private int mode = MODE_FULL;
     private boolean updating;                  // cargando valores en los controles
@@ -94,6 +99,9 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
     private ZoomView view;
     private FocusBar bar;
     private DpadView dpad;
+    private Button parkBtn;
+    private String parkState = "";
+    private boolean parkAsk;                   // falta el segundo toque que confirma
     private FrameLayout stage;                 // la imagen con la cruz encima
     private LinearLayout root;
     private final List<View> chrome = new ArrayList<>();   // lo que se oculta en pantalla completa
@@ -160,6 +168,9 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         int m = px(fullscreen ? 20 : 8);
         dp.setMargins(m, m, m, m);
         dpad.setLayoutParams(dp);
+        FrameLayout.LayoutParams pp = (FrameLayout.LayoutParams) parkBtn.getLayoutParams();
+        pp.setMargins(m, m, m + size + px(10), m);       // a la izquierda de la cruz
+        parkBtn.setLayoutParams(pp);
         LinearLayout.LayoutParams sp = (LinearLayout.LayoutParams) stage.getLayoutParams();
         sp.setMargins(0, fullscreen ? 0 : px(4), 0, fullscreen ? 0 : px(4));
         stage.setLayoutParams(sp);
@@ -378,6 +389,15 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
             }
         });
         stage.addView(dpad, new FrameLayout.LayoutParams(px(132), px(132), Gravity.BOTTOM | Gravity.END));
+        parkBtn = button("Aparcar", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                parkTap();
+            }
+        });
+        parkBtn.setVisibility(View.GONE);
+        stage.addView(parkBtn, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END));
         LinearLayout.LayoutParams vp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
         vp.setMargins(0, px(4), 0, px(4));
         root.addView(stage, vp);
@@ -404,7 +424,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         root.addView(chrome(bar), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, px(14)));
         root.addView(chrome(text("Gira el anillo de enfoque hasta que la nitidez llegue a su máximo (barra verde). "
                 + "Dos dedos: zoom · doble toque: acercar. Cruz de la esquina: mantén apretado un borde para "
-                + "mover la montura; el centro cambia la velocidad. Gira el teléfono: pantalla completa.",
+                + "mover la montura; el centro cambia la velocidad. Aparcar: apagado correcto, dos toques. Gira el teléfono: pantalla completa.",
                 12, C_MUTED, false)));
 
         LinearLayout r3 = row();
@@ -445,9 +465,9 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         expBar = seek(1000, new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                long us = posToExp(p);
-                expLbl.setText("Exposición " + fmtExp(us));
-                if (user && !updating) {
+                if (user && !updating) {       // si la mueve el programa, el texto lo pone el
+                    long us = posToExp(p);
+                    expLbl.setText("Exposición " + fmtExp(us));
                     Map<String, Object> m = map("exposure_us", us);
                     m.put("auto_exposure", false);
                     debounceSet(m);
@@ -530,8 +550,19 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
     }
 
     // ------------------------------------------------------------------ valores
+    private static final int[] EXP_NICE = {10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100};
+
+    /** Posicion de la barra -> exposicion en valores redondos (1; 1,2; 1,5; 2... por decada). */
     static long posToExp(int p) {
-        return Math.round(EXP_MIN * Math.pow(EXP_MAX / EXP_MIN, p / 1000.0));
+        double raw = EXP_MIN * Math.pow(EXP_MAX / EXP_MIN, p / 1000.0);
+        double dec = Math.pow(10, Math.floor(Math.log10(raw))) / 10.0;
+        long best = (long) EXP_MIN;
+        for (int n : EXP_NICE) {
+            long v = Math.round(n * dec);
+            if (v >= EXP_MIN && v <= EXP_MAX
+                    && Math.abs(Math.log(v / raw)) < Math.abs(Math.log(best / raw))) best = v;
+        }
+        return best;
     }
 
     static int expToPos(long us) {
@@ -578,6 +609,22 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         gainBar.setEnabled(!ag);
         gainBar.setProgress((int) gain);
         gainLbl.setText("Ganancia " + gain);
+        updating = false;
+    }
+
+    /** La camara es una para todos: si el PC cambia la exposicion o la ganancia, aca se ve. */
+    private void showShared(boolean ae, long exp, boolean ag, int gain) {
+        updating = true;
+        if (expAuto.isChecked() != ae) expAuto.setChecked(ae);
+        if (gainAuto.isChecked() != ag) gainAuto.setChecked(ag);
+        if (!ae && expBar.getProgress() != expToPos(exp)) {
+            expBar.setProgress(expToPos(exp));
+            expLbl.setText("Exposición " + fmtExp(exp));
+        }
+        if (!ag && gainBar.getProgress() != gain) {
+            gainBar.setProgress(gain);
+            gainLbl.setText("Ganancia " + gain);
+        }
         updating = false;
     }
 
@@ -664,8 +711,20 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         else connect(t, false);
     }
 
-    private static Map<String, Object> applyMode(AsiCamLink l, int mode) throws IOException {
+    /** Pone el modo (Completa / Enfoque) y devuelve los ajustes de la camara. */
+    private static Map<String, Object> applyMode(AsiCamLink l, int mode, boolean views) throws IOException {
         Map<String, Object> m = new LinkedHashMap<>();
+        if (views) {       // la Pi prepara esta vista solo para este telefono: al PC no le cambia nada
+            if (mode == MODE_FOCUS) {
+                m.put("width", 640L);
+                m.put("height", 480L);
+            } else {
+                m.put("max_width", 960L);
+            }
+            m.put("raw8", true);
+            l.setView(m);
+            return l.settings();
+        }
         m.put("image_type", "RAW8");
         if (mode == MODE_FOCUS) {
             m.put("bin", 1L);
@@ -707,19 +766,38 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
                     // si la vez anterior la app se cerro sin devolver los ajustes (la mato el
                     // sistema, se corto la red...), los de ahora son los de la app: se usan
                     // los guardados. Si no, se guardan hasta haberlos devuelto.
+                    final boolean vw = MiniJson.getBool(h, "views");
                     Map<String, Object> saved = loadPendingOriginal(host);
-                    final Map<String, Object> orig = saved != null ? saved : l.settings();
-                    if (saved == null) savePendingOriginal(host, orig);
-                    final Map<String, Object> now = applyMode(l, m);
+                    final Map<String, Object> orig;
+                    before = new LinkedHashMap<>();
+                    mine = new LinkedHashMap<>();
+                    if (vw) {
+                        orig = null;                  // solo se devuelve lo que cambie el telefono
+                        Map<String, Object> b = saved == null ? null : MiniJson.getMap(saved, "before");
+                        Map<String, Object> mi = saved == null ? null : MiniJson.getMap(saved, "mine");
+                        if (b != null && mi != null) {
+                            before.putAll(b);
+                            mine.putAll(mi);
+                        } else if (saved != null) {   // quedo pendiente de una version anterior
+                            l.set(saved);
+                            clearPendingOriginal();
+                        }
+                    } else {
+                        orig = saved != null && !saved.containsKey("before") ? saved : l.settings();
+                        if (orig != saved) savePendingOriginal(host, orig);
+                    }
+                    final Map<String, Object> now = applyMode(l, m, vw);
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
                             if (!visible || isFinishing() || link != null) {
-                                restoreAndClose(l, orig);   // la app ya no esta a la vista
+                                restoreAndClose(l, orig, vw);   // la app ya no esta a la vista
                                 return;
                             }
                             link = l;
                             original = orig;
+                            views = vw;
+                            touchedAt = 0;
                             gainBar.setMax((int) gmax);
                             prefs.edit().putString("host", host).apply();
                             hostEdit.setText(host);
@@ -779,12 +857,33 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         prefs.edit().remove(P_ORIG_HOST).remove(P_ORIG).apply();
     }
 
-    private void restoreAndClose(final AsiCamLink l, final Map<String, Object> orig) {
+    /** Devuelve solo lo que cambio este telefono y nadie volvio a cambiar (hilo ctrl). */
+    private void giveBack(AsiCamLink l) throws IOException {
+        if (before.isEmpty()) return;
+        Map<String, Object> cur = l.settings();
+        Map<String, Object> back = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : before.entrySet()) {
+            String k = e.getKey();
+            if (String.valueOf(cur.get(k)).equals(String.valueOf(mine.get(k)))) back.put(k, e.getValue());
+        }
+        if (!back.isEmpty()) l.set(back);
+        before.clear();
+        mine.clear();
+        clearPendingOriginal();
+    }
+
+    private void restoreAndClose(final AsiCamLink l, final Map<String, Object> orig, final boolean vw) {
         ctrl.execute(new Runnable() {
             @Override
             public void run() {
                 l.stopStream();
-                if (orig != null) {
+                if (vw) {
+                    try {
+                        giveBack(l);
+                    } catch (IOException ignored) {
+                        // la Pi no responde: queda guardado y se devuelve al reconectar
+                    }
+                } else if (orig != null) {
                     try {
                         l.set(orig);   // la camara queda como estaba (para el PC)
                         clearPendingOriginal();
@@ -805,9 +904,10 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         final Jogger j = jogger;
         jogger = null;
         dpad.setActive(false);
+        showPark("");
         mountText = "";
         if (j != null) {
-            j.stopAll();                   // si se estaba moviendo, para ya
+            j.set(0, 0);                   // si se estaba moviendo, para ya
             ctrl.execute(new Runnable() {  // antes de cerrar la conexion (mismo hilo, en orden)
                 @Override
                 public void run() {
@@ -826,10 +926,11 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         }
         focusNow = -1;
         updateFocusUi();
-        if (l != null) restoreAndClose(l, restore ? orig : null);
+        if (l != null) restoreAndClose(l, restore ? orig : null, views);
     }
 
     private void debounceSet(final Map<String, Object> changes) {
+        touchedAt = System.currentTimeMillis();
         if (pendingSet != null) ui.removeCallbacks(pendingSet);
         pendingSet = new Runnable() {
             @Override
@@ -844,10 +945,22 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
     private void sendSet(final Map<String, Object> changes) {
         final AsiCamLink l = link;
         if (l == null) return;
+        touchedAt = System.currentTimeMillis();
         ctrl.execute(new Runnable() {
             @Override
             public void run() {
                 try {
+                    if (views) {               // recordar como estaba lo que se cambia
+                        Map<String, Object> cur = l.settings();
+                        for (String k : changes.keySet()) {
+                            if (!before.containsKey(k)) before.put(k, cur.get(k));
+                        }
+                        mine.putAll(changes);
+                        Map<String, Object> sv = new LinkedHashMap<>();
+                        sv.put("before", before);
+                        sv.put("mine", mine);
+                        savePendingOriginal(l.host, sv);
+                    }
                     l.set(changes);
                 } catch (final IOException e) {
                     ui.post(new Runnable() {
@@ -874,7 +987,7 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
             @Override
             public void run() {
                 try {
-                    applyMode(l, m);
+                    applyMode(l, m, views);
                 } catch (final IOException e) {
                     ui.post(new Runnable() {
                         @Override
@@ -936,6 +1049,9 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
                 }
                 view.setBitmap(show, ov);
                 updateFocusUi();
+                if (pendingSet == null && System.currentTimeMillis() - touchedAt > 2500) {
+                    showShared(ae, fe, ag, fg);
+                }
                 if (ae || ag) showAuto(ae, fe, ag, fg);
             }
         });
@@ -947,7 +1063,8 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
         final String t;
         if (s != null) {
             t = String.format("giro %+.1f° · inclinación %+.1f°%s", s.panDeg(), s.tiltDeg(),
-                    s.moving ? " · moviendo" : "");
+                    s.parked() ? " · " + s.park : s.moving ? " · moviendo" : "")
+                    + (s.viewers > 1 ? " · " + s.viewers + " viendo" : "");
         } else {
             t = error == null ? "sin montura en esta Raspberry" : "montura: " + error;
         }
@@ -956,9 +1073,51 @@ public class MainActivity extends Activity implements AsiCamLink.Listener, Jogge
             @Override
             public void run() {
                 if (jogger == null) return;
-                dpad.setActive(s != null);
+                dpad.setActive(s != null && !s.parked());
+                showPark(s == null ? "" : s.park);
             }
         });
+    }
+
+    /** Boton Aparcar / Encender segun lo que diga la Raspberry ("" = no sabe aparcar). */
+    private void showPark(String st) {
+        if (!st.equals(parkState)) parkAsk = false;
+        parkState = st;
+        String t;
+        if ("aparcada".equals(st)) t = parkAsk ? "¿Encender?" : "Encender";
+        else if ("no".equals(st)) t = parkAsk ? "¿Aparcar?" : "Aparcar";
+        else t = "Parar";                                // aparcando o encendiendo
+        parkBtn.setText(t);
+        ((GradientDrawable) parkBtn.getBackground()).setColor(parkAsk ? C_SEL : 0xB3232C34);
+        parkBtn.setTextColor("aparcada".equals(st) ? C_OK : "no".equals(st) ? C_TEXT : C_ERR);
+        parkBtn.setVisibility(st.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    /** Dos toques para aparcar o encender (mueven la montura); uno para parar. */
+    private void parkTap() {
+        if (jogger == null || parkState.isEmpty()) return;
+        boolean off = "aparcada".equals(parkState);
+        if (!off && !"no".equals(parkState)) {
+            jogger.stopAll();
+            return;
+        }
+        if (!parkAsk) {
+            parkAsk = true;
+            showPark(parkState);
+            ui.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (parkAsk) {
+                        parkAsk = false;
+                        showPark(parkState);
+                    }
+                }
+            }, 3000);
+            return;
+        }
+        parkAsk = false;
+        jogger.park(!off);
+        showPark(off ? "encendiendo" : "aparcando");
     }
 
     @Override

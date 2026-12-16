@@ -29,11 +29,13 @@ public final class Jogger {
     private int wantY;
     private double speed;
     private boolean stopNow;
+    private Boolean parkNow;                  // true = aparcar, false = encender
 
     // solo el hilo del jogger
     private int sentX;
     private int sentY;
     private double sentSpeed = -1;
+    private int sentGen;
     private long lastCmd;
     private long lastState;
 
@@ -75,7 +77,17 @@ public final class Jogger {
         notifyAll();
     }
 
-    /** Termina el hilo; si algo se movia, antes manda STOP. Espera hasta 1 s. */
+    /** Aparcar (true) o encender (false). */
+    public synchronized void park(boolean on) {
+        wantX = 0;
+        wantY = 0;
+        parkNow = on;
+        dirty = true;
+        notifyAll();
+    }
+
+    /** Termina el hilo; antes para los ejes que movia este telefono (no los de otro usuario,
+     *  ni un aparcado en curso). Espera hasta 1 s. */
     public void close() {
         synchronized (this) {
             wantX = 0;
@@ -97,6 +109,7 @@ public final class Jogger {
             double sp;
             boolean stop;
             boolean alive;
+            Boolean park;
             synchronized (this) {
                 if (running && !dirty) {
                     try {
@@ -111,13 +124,19 @@ public final class Jogger {
                 sp = speed;
                 stop = stopNow;
                 stopNow = false;
+                park = parkNow;
+                parkNow = null;
                 alive = running;
             }
             long now = System.currentTimeMillis();
             try {
                 if (!alive) {
-                    if (sentX != 0 || sentY != 0) mount.stop();
+                    if (sentX != 0) mount.jog('X', 0);
+                    if (sentY != 0) mount.jog('Y', 0);
                     return;
+                }
+                if (mount.generation() != sentGen) {
+                    sentX = sentY = 0;           // conexion nueva: la Pi ya paro lo anterior
                 }
                 boolean sent = false;
                 if (stop) {
@@ -140,7 +159,13 @@ public final class Jogger {
                     sentY = wy;
                     sent = true;
                 }
+                if (park != null) {
+                    mount.park(park);
+                    lastState = 0;               // mostrar el cambio enseguida
+                    sent = true;
+                }
                 if (sent) {
+                    sentGen = mount.generation();
                     lastCmd = now;
                 } else if ((sentX != 0 || sentY != 0) && now - lastCmd >= KEEPALIVE_MS) {
                     mount.line("PING");          // mantiene vivo el watchdog mientras se aprieta

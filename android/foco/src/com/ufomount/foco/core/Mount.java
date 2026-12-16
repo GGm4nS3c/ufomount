@@ -9,8 +9,8 @@ import java.util.Map;
 /**
  * La montura (servos X e Y) a traves del canal de control de asicam (5300, comando "ptz").
  *
- * Usa ese canal y no el puerto PTZ 5000 porque el 5000 acepta un solo cliente: si el telefono
- * se conectara ahi, el PC perderia la montura. Las lineas son las mismas del firmware
+ * Para la Raspberry el telefono es un usuario mas: tiene su velocidad, sus limites y su
+ * watchdog, y el PC puede estar conectado a la vez. Las lineas son las mismas del firmware
  * (X/Y pulso, SX/SY, STOP, RATEX/RATEY, WDT, PING). Los numeros son los de scripts/ptz_gui.py.
  */
 public final class Mount {
@@ -34,11 +34,22 @@ public final class Mount {
         public final int x;
         public final int y;
         public final boolean moving;
+        /** "no", "aparcando", "aparcada", "encendiendo"; "" = la Pi no sabe aparcar. */
+        public final String park;
+        /** Cuantos estan viendo la camara (este telefono incluido). */
+        public final int viewers;
 
-        State(int x, int y, boolean moving) {
+        State(int x, int y, boolean moving, String park, int viewers) {
             this.x = x;
             this.y = y;
             this.moving = moving;
+            this.park = park;
+            this.viewers = viewers;
+        }
+
+        /** Aparcada o en camino: no se mueve con la cruz. */
+        public boolean parked() {
+            return !park.isEmpty() && !"no".equals(park);
         }
 
         public double panDeg() {
@@ -73,13 +84,25 @@ public final class Mount {
 
     /** Estado actual, o null si la Pi no tiene control de la montura. */
     public State state() throws IOException {
-        Map<String, Object> p = MiniJson.getMap(link.status(), "ptz");
+        Map<String, Object> st = link.status();
+        Map<String, Object> p = MiniJson.getMap(st, "ptz");
         if (p == null) return null;
         Map<String, Object> x = MiniJson.getMap(p, "X");
         Map<String, Object> y = MiniJson.getMap(p, "Y");
         if (x == null || y == null) return null;
         return new State((int) MiniJson.getLong(x, "cur", 1500), (int) MiniJson.getLong(y, "cur", 1500),
-                MiniJson.getBool(p, "moving"));
+                MiniJson.getBool(p, "moving"), MiniJson.getString(p, "park", ""),
+                st.get("clients") instanceof List ? ((List<?>) st.get("clients")).size() : 0);
+    }
+
+    /** Aparcar (X al centro, Y a +90° y soltar) o encender (Y a 0°). Lo hace la Pi sola. */
+    public void park(boolean on) throws IOException {
+        line(on ? "PARK" : "UNPARK");
+    }
+
+    /** Cambia si la conexion se rehizo: la Pi ya paro lo que movia la anterior. */
+    public int generation() {
+        return link.ctrlGeneration;
     }
 
     /** Velocidad de los dos ejes y watchdog; antes de mover. */

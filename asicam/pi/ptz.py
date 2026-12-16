@@ -4,9 +4,15 @@
 Es el firmware v4.1 (firmware/ptztest/ptztest.ino) pasado a Python, con el
 mismo protocolo de lineas, asi scripts/ptz_gui.py lo maneja sin cambios:
 
-    5000/TCP  comandos de texto terminados en \\n (una conexion a la vez;
-              una nueva reemplaza a la anterior)
-    5000/UDP  busqueda: a "UFOMOUNT?" contesta "UFOMOUNT PTZ v5.1 ip=<ip>:5000 ..."
+    5000/TCP  comandos de texto terminados en \\n (hasta 8 clientes a la vez)
+    5000/UDP  busqueda: a "UFOMOUNT?" contesta "UFOMOUNT PTZ v5.2 ip=<ip>:5000 ..."
+
+Varios usuarios a la vez (PC, telefono...): cada canal tiene su velocidad
+(RATE), sus limites (LIM) y su watchdog (WDT), y STATUS le muestra los suyos;
+el que no los fijo usa los ultimos que fijo alguien. Cada eje obedece a la
+ultima orden y recuerda quien la dio: si ese canal calla o se cae, se para ese
+eje y nada mas. STOP de cualquiera para todo. Conectarse, o mandar limites,
+no mueve lo que puso otro.
 
 Comandos (mayus/minus indistinto), iguales que en el firmware:
     PING -> PONG PTZ        X <us> / Y <us>       SX / SY / STOP
@@ -48,7 +54,7 @@ import socket
 import threading
 import time
 
-VERSION = "v5.1"
+VERSION = "v5.2"
 TCP_PORT = 5000
 DISCOVERY_PORT = 5000
 DISCOVERY_MSG = b"UFOMOUNT?"
@@ -77,7 +83,7 @@ TICK_S = 0.020                    # el firmware mueve cada 20 ms
 MAX_TICK_MS = 60.0                # si un tick se atrasa no se "recupera" de golpe
 ATTACH_STAGGER_S = 0.3            # escalona el pico de energizado entre servos
 LINE_MAX = 39                     # como el buffer de 40 bytes del firmware
-SEND_TIMEOUT_S = 2.0
+MAX_CLIENTS = 8
 
 log = logging.getLogger("asicam.ptz")
 
@@ -171,8 +177,10 @@ class Axis:
     def __init__(self, lim):
         self.cur = CENTER_US      # pulso aplicado (o estimado si esta suelto)
         self.tgt = CENTER_US      # pulso objetivo
-        self.lo, self.hi = lim
-        self.rate = DEFAULT_RATE  # us/s
+        self.lo, self.hi = lim    # los ultimos que fijo alguien (para quien no fijo los suyos)
+        self.rate = DEFAULT_RATE  # us/s, idem
+        self.run_rate = DEFAULT_RATE   # la del movimiento en curso
+        self.src = None           # canal que dio la ultima orden de este eje
         self.acc = 0.0            # resto fraccional en mili-us
         self.att = False
         self.last_act = 0.0
@@ -182,8 +190,8 @@ class Axis:
 class Ptz:
     """Estado y comandos de la montura; no sabe nada de la red.
 
-    `src` identifica el canal de cada comando (una conexion TCP, el canal
-    JSON...): el watchdog vigila al canal que ordeno el ultimo movimiento.
+    `src` identifica el canal de cada comando (cada conexion TCP o JSON es uno):
+    el watchdog vigila, eje por eje, al canal que ordeno el movimiento.
     `state_path`: archivo donde se recuerda el aparcado (None = no guardar).
     """
 
@@ -196,7 +204,7 @@ class Ptz:
         self.idle_ms = DEFAULT_IDLE_MS
         self.wdt_ms = 0
         self.last_cmd = {}
-        self.move_src = None
+        self.own = {}             # src -> {"limX": (lo, hi), "rateX": us_s, "wdt": ms...}
         self.clock = clock
         self.net_status = None    # funcion(src) -> linea NET; la pone el servicio
         self._last_tick = None
@@ -256,16 +264,19 @@ class Ptz:
         if self.park != PARK_NO:
             self._set_park(PARK_NO)
 
-    def _start_park(self):
+    def _start_park(self, src):
+        for a in self.ax.values():
+            a.src = src
         x = self.ax["X"]
         x.tgt = PARK_X_US
         x.last_act = self._now()
         self._set_park(PARKING)
 
-    def _start_unpark(self):
+    def _start_unpark(self, src):
         for name in ("X", "Y"):
             a = self.ax[name]
-            a.tgt = constrain(CENTER_US, a.lo, a.hi)
+            a.tgt = constrain(CENTER_US, *self._lim(src, name))
+            a.src = src
             a.last_act = self._now()
         self._set_park(UNPARKING)
 
@@ -290,6 +301,17 @@ class Ptz:
             if x.cur == x.tgt and y.cur == y.tgt:
                 self._set_park(PARK_NO)
                 notes.append("UNPARKED X=%d Y=%d" % (x.cur, y.cur))
+
+    # ajustes propios de cada canal; sin ellos, los ultimos que fijo alguien
+    def _lim(self, src, name):
+        a = self.ax[name]
+        return self.own.get(src, {}).get("lim" + name, (a.lo, a.hi))
+
+    def _rate(self, src, name):
+        return self.own.get(src, {}).get("rate" + name, self.ax[name].rate)
+
+    def _wdt(self, src):
+        return self.own.get(src, {}).get("wdt", self.wdt_ms)
 
     # acoplar en la posicion actual estimada: sin salto al energizar
     def _attach(self, name):
@@ -317,13 +339,15 @@ class Ptz:
         with self.lock:
             self.last_cmd[src] = self._now()
 
-    def status_line(self):
+    def status_line(self, src=None):
         # lo nuevo va al final: la GUI y las pruebas leen el comienzo con la misma expresion
         x, y = self.ax["X"], self.ax["Y"]
         return ("attX=%d attY=%d X=%d/%d [%d-%d] Y=%d/%d [%d-%d] rateX=%d rateY=%d idle=%d"
                 " holdX=%d holdY=%d park=%s"
-                % (x.att, y.att, x.cur, x.tgt, x.lo, x.hi, y.cur, y.tgt, y.lo, y.hi,
-                   x.rate, y.rate, self.idle_ms, x.hold, y.hold, self.park))
+                % ((x.att, y.att, x.cur, x.tgt) + self._lim(src, "X")
+                   + (y.cur, y.tgt) + self._lim(src, "Y")
+                   + (self._rate(src, "X"), self._rate(src, "Y"), self.idle_ms,
+                      x.hold, y.hold, self.park)))
 
     def state(self):
         """Estado como diccionario (para el canal JSON de asicam)."""
@@ -364,12 +388,12 @@ class Ptz:
                     return ["OK PARK ya aparcada"]
             self._attach_both()
             with self.lock:
-                self._start_park()
+                self._start_park(src)
             return ["OK PARK"]
         if cmd == "UNPARK":
             self._attach_both()
             with self.lock:
-                self._start_unpark()
+                self._start_unpark(src)
             return ["OK UNPARK"]
         with self.lock:
             return self._handle(cmd, src)
@@ -387,12 +411,15 @@ class Ptz:
             self._user_moves()
             if not a.att:
                 self._attach(name)
-            a.tgt = constrain(v, a.lo, a.hi)
+            a.tgt = constrain(v, *self._lim(src, name))
+            a.run_rate = self._rate(src, name)
             a.last_act = now
-            self.move_src = src
+            a.src = src
             return ["OK %s -> %d" % (name, a.tgt)]
         if cmd in ("SX", "SY"):
             a = self.ax[cmd[1]]
+            if a.src not in (None, src):     # ya lo mueve (o aparca) otro: STOP si lo para
+                return ["OK %s @%d" % (cmd, a.cur)]
             a.tgt = a.cur
             if self.park in (PARKING, UNPARKING):
                 self._set_park(PARK_NO)      # parar cancela aparcar/encender
@@ -428,7 +455,10 @@ class Ptz:
                 return ["ERR uso: LIMX <min> <max> dentro de 500-2500"]
             a = self.ax[cmd[3]]
             a.lo, a.hi = p
-            if self.park == PARK_NO:     # aparcar/aparcada: +90 queda fuera de LIMY a proposito
+            self.own.setdefault(src, {})["lim" + cmd[3]] = p
+            # solo re-acota lo que ordeno este canal: conectarse no mueve lo que puso otro
+            # (y aparcar/aparcada queda fuera de LIMY a proposito)
+            if self.park == PARK_NO and a.src == src:
                 a.tgt = constrain(a.tgt, a.lo, a.hi)
             return ["OK LIM %d %d" % p]
         for prefix, names in (("RATEX ", "X"), ("RATEY ", "Y"), ("RATE ", "XY")):
@@ -436,9 +466,14 @@ class Ptz:
                 v = parse_u16(cmd[len(prefix):])
                 if v is None:
                     return ["ERR %s: valor invalido" % prefix.strip()]
+                v = constrain(v, 5, 5000)
                 for name in names:
-                    self.ax[name].rate = constrain(v, 5, 5000)
-                return ["OK %s %d" % (prefix.strip(), self.ax[names[0]].rate)]
+                    a = self.ax[name]
+                    a.rate = v
+                    self.own.setdefault(src, {})["rate" + name] = v
+                    if a.src == src:
+                        a.run_rate = v       # en vivo, si es quien lo mueve
+                return ["OK %s %d" % (prefix.strip(), v)]
         if cmd.startswith("IDLE "):
             v = parse_u16(cmd[5:])
             if v is None:
@@ -450,9 +485,10 @@ class Ptz:
             if v is None:
                 return ["ERR WDT: valor invalido"]
             self.wdt_ms = v
+            self.own.setdefault(src, {})["wdt"] = v
             return ["OK WDT %d" % v]
         if cmd == "STATUS":
-            return [self.status_line()]
+            return [self.status_line(src)]
         if cmd == "NET":
             return [self.net_status(src) if self.net_status else "NET hw=raspberry (sin red)"]
         return ["ERR comando desconocido"]
@@ -467,7 +503,7 @@ class Ptz:
             auto = self.park in (PARKING, UNPARKING)   # aparcar/encender: el servidor manda
             for name, a in self.ax.items():
                 if a.att and a.cur != a.tgt:
-                    a.acc += (PARK_RATE[name] if auto else a.rate) * dt   # mili-us
+                    a.acc += (PARK_RATE[name] if auto else a.run_rate) * dt   # mili-us
                     step = int(a.acc // 1000)
                     if step:
                         a.acc -= step * 1000
@@ -479,12 +515,15 @@ class Ptz:
                     a.last_act = now
                 else:
                     a.acc = 0.0
-            # watchdog de enlace: movimiento en curso y su canal callado -> parar
+            # watchdog de enlace: movimiento en curso y su canal callado -> parar ese eje
             # (aparcar/encender no: lo hace el servidor solo, aunque el cliente se vaya)
-            if (self.wdt_ms > 0 and not auto and self.is_moving()
-                    and now - self.last_cmd.get(self.move_src, 0.0) >= self.wdt_ms):
-                self._stop_all()
-                notes.append("WATCHDOG STOP")
+            if not auto:
+                late = [a for a in self.ax.values() if a.att and a.cur != a.tgt
+                        and 0 < self._wdt(a.src) <= now - self.last_cmd.get(a.src, 0.0)]
+                for a in late:
+                    a.tgt = a.cur
+                if late:
+                    notes.append("WATCHDOG STOP")
             if auto:
                 self._park_step(now, notes)
             # auto-detach por inactividad: silencio y cero zumbido en reposo, salvo los ejes
@@ -498,16 +537,22 @@ class Ptz:
         return notes
 
     def channel_lost(self, src):
-        """Se cayo el canal `src`: si era el que movia la montura, se detiene."""
+        """Se cayo el canal `src`: se paran los ejes que estaba moviendo (los de otros, no)."""
         with self.lock:
             self.last_cmd.pop(src, None)
-            if self.park in (PARKING, UNPARKING):
-                return False             # aparcar/encender sigue aunque se vaya el cliente
-            if self.is_moving() and self.move_src == src:
-                self._stop_all()
+            self.own.pop(src, None)
+            auto = self.park in (PARKING, UNPARKING)   # sigue aunque se vaya el cliente
+            stopped = False
+            for a in self.ax.values():
+                if a.src != src:
+                    continue
+                a.src = None
+                if not auto and a.att and a.cur != a.tgt:
+                    a.tgt = a.cur
+                    stopped = True
+            if stopped:
                 log.info("cliente caido con movimiento -> STOP")
-                return True
-        return False
+            return stopped
 
     def shutdown(self):
         with self.lock:
@@ -574,6 +619,17 @@ class Client:
         self.sock.close()
 
 
+def set_keepalive(sock):
+    """Detecta en ~25 s a un cliente que se fue sin cerrar (WiFi cortada, PC apagado)."""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt, v in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+        if hasattr(socket, opt):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), v)
+            except OSError:
+                pass
+
+
 def local_ip_for(remote_ip):
     """IP propia que usa la Pi para llegar a `remote_ip`."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -605,7 +661,7 @@ class PtzService:
         self.ptz = ptz
         self.bind, self.port, self.discovery_port = bind, port, discovery_port
         self.stop_event = threading.Event()
-        self.client = None
+        self.clients = []
         self.client_lock = threading.Lock()
         self.threads = []
         self.tcp = self.udp = None
@@ -639,8 +695,8 @@ class PtzService:
     def stop(self):
         self.stop_event.set()
         with self.client_lock:
-            c, self.client = self.client, None
-        if c:
+            clients, self.clients = self.clients, []
+        for c in clients:
             c.close()
         for t in self.threads:
             t.join(2)
@@ -650,20 +706,27 @@ class PtzService:
         self.ptz.shutdown()
         log.info("PTZ detenido, servos sueltos")
 
+    def client_count(self):
+        with self.client_lock:
+            return len(self.clients)
+
     def notify(self, line):
         with self.client_lock:
-            c = self.client
+            clients = list(self.clients)
         log.info("aviso: %s", line)
-        if c:
+        for c in clients:
             c.send(line)
 
     def _net_status(self, src):
         with self.client_lock:
-            c = self.client
-        ip = c.sock.getsockname()[0] if c and c.src == src else local_ip_for("8.8.8.8")
+            n = len(self.clients)
+            mine = [c for c in self.clients if c.src == src]
+        try:
+            ip = mine[0].sock.getsockname()[0] if mine else local_ip_for("8.8.8.8")
+        except OSError:
+            ip = "0.0.0.0"
         link, desc = link_info()
-        return "NET hw=raspberry link=%s ip=%s:%d (%s) cliente=%d" % (link, ip, self.port, desc,
-                                                                     1 if c else 0)
+        return "NET hw=raspberry link=%s ip=%s:%d (%s) cliente=%d" % (link, ip, self.port, desc, n)
 
     def _tick_loop(self):
         nxt = time.monotonic()
@@ -691,25 +754,26 @@ class PtzService:
                     break
                 continue
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            sock.settimeout(SEND_TIMEOUT_S)
+            set_keepalive(sock)
             client = Client(sock, addr)
             with self.client_lock:
-                old, self.client = self.client, client
-            if old:
-                old.send("BYE otra conexion tomo el control")
-                old.close()
-                self.ptz.channel_lost(old.src)
+                full = len(self.clients) >= MAX_CLIENTS
+                if not full:
+                    self.clients.append(client)
+                n = len(self.clients)
+            if full:
+                client.send("BYE demasiados clientes (%d)" % MAX_CLIENTS)
+                client.close()
+                continue
             self.ptz.touch(client.src)
             client.send("UFOMOUNT PTZ %s LISTO (TCP)" % VERSION)
-            log.info("PTZ: cliente %s conectado", addr[0])
+            log.info("PTZ: cliente %s conectado (%d en total)", addr[0], n)
             t = threading.Thread(target=self._client_loop, args=(client,), name="ptz-cliente",
                                  daemon=True)
             t.start()
 
     def _client_loop(self, client):
         lb = LineBuf()
-        client.sock.settimeout(None)   # lectura bloqueante; los envios usan sendall
         try:
             while not self.stop_event.is_set():
                 try:
@@ -730,8 +794,8 @@ class PtzService:
         finally:
             client.close()
             with self.client_lock:
-                if self.client is client:
-                    self.client = None
+                if client in self.clients:
+                    self.clients.remove(client)
             self.ptz.channel_lost(client.src)
             log.info("PTZ: cliente %s desconectado", client.addr[0])
 
@@ -748,8 +812,7 @@ class PtzService:
             if data[:len(DISCOVERY_MSG)] != DISCOVERY_MSG:
                 continue
             ip = self.bind if self.bind not in ("", "0.0.0.0") else local_ip_for(addr[0])
-            with self.client_lock:
-                busy = 1 if self.client else 0
+            busy = self.client_count()
             reply = "UFOMOUNT PTZ %s ip=%s:%d raspberry cliente=%d" % (VERSION, ip, self.port, busy)
             try:
                 self.udp.sendto(reply.encode("ascii"), addr)

@@ -153,6 +153,26 @@ public class DesktopTest {
                 check("nitidez medida en el recorte", Focus.sharpness(last.gray8(), last.width, last.height) > 0, null);
             }
 
+            if (MiniJson.getBool(h, "views")) {
+                System.out.println("5b) Vista propia (sin cambiar la camara a los demas)");
+                link.set(original);
+                Map<String, Object> vw = new LinkedHashMap<>();
+                vw.put("max_width", 960L);
+                vw.put("raw8", true);
+                link.setView(vw);
+                f = waitFrame(frames, maxW / 2, maxH / 2, 8000);
+                check("imagen reducida por la Pi", f != null, null);
+                vw = new LinkedHashMap<>();
+                vw.put("width", 640L);
+                vw.put("height", 480L);
+                link.setView(vw);
+                f = waitFrame(frames, 640, 480, 8000);
+                check("recorte del centro por la Pi", f != null, null);
+                check("los ajustes de la camara no cambian", MiniJson.stringify(link.settings()).equals(
+                        MiniJson.stringify(original)), null);
+                link.setView(null);
+            }
+
             System.out.println("6) Exposicion y ganancia");
             m = new LinkedHashMap<>();
             m.put("exposure_us", 5000L);
@@ -258,11 +278,78 @@ public class DesktopTest {
         m.jog('X', 1);
         Thread.sleep(1800);
         check("sin señal del telefono, la Pi para sola (watchdog 1 s)", !m.state().moving, null);
+        testShared(link, m);
         m.line("X 1500");
         m.line("Y 1500");
         waitStill(m, 15000);
         Mount.State z = m.state();
         check("vuelve al centro", z.x == 1500 && z.y == 1500, null);
+    }
+
+    static String waitPark(Mount m, String want, long ms) throws Exception {
+        long t0 = System.currentTimeMillis();
+        while (System.currentTimeMillis() - t0 < ms && !want.equals(m.state().park)) Thread.sleep(100);
+        return m.state().park;
+    }
+
+    /** Aparcar / Encender y la convivencia con otro usuario (el PC). Solo simulador. */
+    static void testShared(AsiCamLink link, Mount m) throws Exception {
+        System.out.println("7) Aparcar y otro usuario a la vez");
+        final List<Mount.State> seen = Collections.synchronizedList(new ArrayList<Mount.State>());
+        Jogger j = new Jogger(m, 25.0, new Jogger.Listener() {
+            @Override
+            public void onMountState(Mount.State s, String error) {
+                if (s != null) seen.add(s);
+            }
+        });
+        AsiCamLink pcLink = new AsiCamLink(link.host);
+        Mount pc = new Mount(pcLink);
+        pc.prepare(8.0);
+        j.set(1, 0);
+        Thread.sleep(300);
+        pc.jog('Y', 1);
+        int x0 = m.state().x;
+        int y0 = m.state().y;
+        Thread.sleep(600);
+        Mount.State s = m.state();
+        check("el PC y el telefono mueven un eje cada uno", s.x != x0 && s.y > y0, "X " + x0 + "->" + s.x + ", Y " + y0 + "->" + s.y);
+        double v = Math.abs(s.x - x0) / Mount.X_US_PER_DEG / 0.6;
+        check("cada uno con su velocidad (telefono 25°/s)", v > 18 && v < 40, String.format("%.0f°/s", v));
+        j.close();                                     // se cierra la app
+        Mount.State a = m.state();
+        Thread.sleep(300);
+        Mount.State b = m.state();
+        check("al cerrar la app sigue lo que mueve el PC", a.x == b.x && b.y > a.y, "Y " + a.y + "->" + b.y);
+        pc.stop();
+
+        j = new Jogger(m, 25.0, new Jogger.Listener() {
+            @Override
+            public void onMountState(Mount.State st, String error) {
+            }
+        });
+        j.park(true);
+        Thread.sleep(700);
+        check("Aparcar desde el telefono", "aparcando".equals(m.state().park), m.state().park);
+        j.stopAll();
+        Thread.sleep(400);
+        check("Parar lo cancela", "no".equals(m.state().park), m.state().park);
+        j.park(true);
+        Thread.sleep(700);
+        j.close();                                     // salir de la app a medio aparcar
+        check("aparcar termina aunque se cierre la app", "aparcada".equals(waitPark(m, "aparcada", 25000)),
+                String.format("incl. %+.0f°", m.state().tiltDeg()));
+        check("aparcada: la cruz queda bloqueada", m.state().parked(), null);
+        j = new Jogger(m, 25.0, new Jogger.Listener() {
+            @Override
+            public void onMountState(Mount.State st, String error) {
+            }
+        });
+        j.park(false);
+        Thread.sleep(500);
+        waitPark(m, "no", 20000);
+        check("Encender: mira al horizonte", Math.abs(m.state().tiltDeg()) < 0.5, String.format("%+.1f°", m.state().tiltDeg()));
+        j.close();
+        pcLink.close();
     }
 
     static void waitStill(Mount m, long ms) throws Exception {

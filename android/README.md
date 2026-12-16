@@ -33,7 +33,7 @@ python android/foco/build.py --install
 4. **Nitidez**: el número sube al acercarse al foco. Girar el anillo despacio: cuando el
    número llega a su máximo (barra verde) la cámara está enfocada; si se pasa, baja.
    **Reiniciar máx.** vuelve a empezar (p. ej. al cambiar de objeto o de exposición).
-5. **Exposición** y **Ganancia**, con Auto. De noche hay que subirlas: con la imagen negra
+5. **Exposición** (en valores redondos) y **Ganancia**, con Auto. De noche hay que subirlas: con la imagen negra
    la nitidez no sirve.
 6. Dos dedos: zoom. Doble toque: acercar o volver a ajustar. **Cruz**: líneas centrales.
 7. **Mover la montura**: la cruz redonda de la esquina de la imagen. Mantener apretado un borde
@@ -46,17 +46,25 @@ python android/foco/build.py --install
    barras del sistema (deslizar desde el borde las muestra un momento). Al volver a vertical
    aparecen los controles. Necesita la rotación automática del teléfono activada.
 
-La montura va por el canal de control de la cámara (5300), no por el puerto PTZ (5000): ese
-acepta un solo cliente y el PC perdería la montura. Mientras se aprieta la cruz la app manda
-una señal cada 300 ms; si se corta la WiFi, la Pi para la montura sola en 1 s (watchdog). Al
-salir de la app o pasar a segundo plano, también se para. La velocidad es una sola para todos:
-si el PC está conectado, su próximo cambio de velocidad vuelve a mandar la suya.
+9. **Aparcar / Encender** (al lado de la cruz): el apagado correcto de la montura. Pide dos toques,
+   para no moverla sin querer. Aparcar lleva X al centro e Y a +90° y suelta los servos; Encender
+   la deja mirando al horizonte. Mientras se mueve, el botón dice **Parar**. Aparcada, la cruz
+   queda apagada.
 
-Mientras la app está conectada, la cámara usa su modo (los ajustes son los mismos para todos
-los clientes, así que el PC también ve ese recorte). **Al salir o pasar a segundo plano, la
-app devuelve la cámara a los ajustes que tenía.** Esos ajustes quedan guardados en el teléfono
-hasta haberlos devuelto: si la app se cierra a la fuerza o se corta la red, los devuelve en la
-próxima conexión. La pantalla no se apaga mientras está abierta.
+**El PC puede estar conectado a la vez.** Con el servidor v5.2 de la Raspberry, el teléfono es un
+usuario más: tiene su propia velocidad, y su vista (Completa o Enfoque) la prepara la Pi solo para
+él, sin cambiar la imagen del PC. La exposición y la ganancia sí son las mismas para todos: lo que
+cambia uno lo ve el otro. Arriba de la imagen dice cuántos están viendo.
+
+Mientras se aprieta la cruz la app manda una señal cada 300 ms; si se corta la WiFi, la Pi para
+sola en 1 s (watchdog). Al salir de la app o pasar a segundo plano también se para, pero no lo que
+mueva el PC ni un aparcado en curso.
+
+Al salir, la app devuelve la exposición y la ganancia que cambió ella, salvo que otro las haya
+vuelto a cambiar. Si se cierra a la fuerza o se corta la red, lo hace en la próxima conexión. La
+pantalla no se apaga mientras está abierta. Con el PC conectado, Enfoque va a unos 14 fps en vez de
+37, porque la cámara tiene que leer la imagen completa para él. Con un servidor anterior a v5.2 la
+app cambia el modo de la cámara para todos, como antes.
 
 Probado en un Samsung Galaxy S22 Ultra (Android 16) contra la Pi real: búsqueda por WiFi sin
 nada guardado (la encuentra y se conecta en unos 2 s), video por WiFi en los dos modos
@@ -95,15 +103,15 @@ desinstalarla.
 El núcleo (`src/com/ufomount/foco/core`: búsqueda, protocolo, nitidez, montura) no depende de
 Android, así que se prueba en el PC contra la Pi real: busca, se conecta, pasa por los dos
 modos, cambia exposición y ganancia, comprueba el índice de nitidez y deja la cámara como
-estaba (18 pruebas). Así no mueve la montura.
+estaba (21 pruebas). Así no mueve la montura.
 
 ```bash
 python android/foco/build.py --test 192.168.201.0
 ```
 
-La cruz se prueba contra el simulador (`--montura`, 30 pruebas): mover con cada borde y en
-diagonal, parar al soltar, seguir moviendo más de 1 s, STOP, parar al cerrar y el watchdog si
-se corta la red. **Mueve los servos**, así que solo corre si la cámara se llama "Simulador…":
+La cruz se prueba contra el simulador (`--montura`, 41 pruebas): mover con cada borde y en
+diagonal, parar al soltar, seguir moviendo más de 1 s, STOP, parar al cerrar, el watchdog si
+se corta la red, aparcar y encender, y otro usuario moviendo a la vez. **Mueve los servos**, así que solo corre si la cámara se llama "Simulador…":
 la búsqueda también encuentra la Pi real.
 
 ```bash

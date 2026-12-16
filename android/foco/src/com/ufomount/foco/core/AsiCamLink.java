@@ -45,6 +45,10 @@ public final class AsiCamLink implements Closeable {
     private int reqId;
     private volatile boolean streaming;
     private volatile Socket dataSock;
+    private String view;                       // linea {"view":...} (candado viewLock)
+    private final Object viewLock = new Object();
+    /** Sube con cada conexion de control: para la Raspberry, cada una es un usuario nuevo. */
+    public volatile int ctrlGeneration;
     private Thread rx;
     // candado propio del flujo: request() puede tener el del objeto tomado hasta 10 s
     // esperando al servidor, y startStream() se llama desde la pantalla
@@ -69,6 +73,7 @@ public final class AsiCamLink implements Closeable {
         ctrl = s;
         in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
         out = s.getOutputStream();
+        ctrlGeneration++;
     }
 
     private void closeCtrl() {
@@ -141,6 +146,26 @@ public final class AsiCamLink implements Closeable {
         return MiniJson.getMap(request("set", p), "settings");
     }
 
+    /** Pide una vista propia del video (reducida o recortada por la Raspberry) sin cambiar la
+     *  camara para los demas. Solo si hello trae "views". null = cuadro completo. Usa la red. */
+    public void setView(Map<String, Object> v) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("view", v);
+        synchronized (viewLock) {
+            view = MiniJson.stringify(m) + "\n";
+            sendView(dataSock);                // si aun no hay conexion, se manda al conectar
+        }
+    }
+
+    private void sendView(Socket s) {
+        if (s == null || view == null) return;
+        try {
+            s.getOutputStream().write(view.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+            // conexion caida: al reconectar se manda de nuevo
+        }
+    }
+
     /** Empieza a recibir cuadros en un hilo propio; reconecta solo si se corta. */
     public void startStream(final Listener listener) {
         synchronized (streamLock) {
@@ -186,7 +211,10 @@ public final class AsiCamLink implements Closeable {
                 s.setReceiveBufferSize(4 << 20);
                 s.connect(new InetSocketAddress(host, dataPort), 4000);
                 s.setSoTimeout(15000);
-                dataSock = s;
+                synchronized (viewLock) {
+                    dataSock = s;
+                    sendView(s);
+                }
                 l.onStream(true, null);
                 DataInputStream din = new DataInputStream(new BufferedInputStream(s.getInputStream(), 1 << 16));
                 while (streaming) {

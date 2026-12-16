@@ -23,8 +23,8 @@ import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-VERSION_CODE = 2
-VERSION_NAME = "0.2.0"
+VERSION_CODE = 4
+VERSION_NAME = "0.3.1"
 MIN_SDK = 26
 TARGET_SDK = 35
 BUILD_TOOLS = "35.0.0"
